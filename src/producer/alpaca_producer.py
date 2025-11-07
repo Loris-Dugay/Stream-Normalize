@@ -56,8 +56,8 @@ def quote_to_record(quote: dict[str, Any]) -> dict[str, Any]:
         "ask_size": _safe_float(getattr(quote, "ask_size", None)),
         "timestamp": _to_millis(getattr(quote, "timestamp", None)),
         "conditions": list(getattr(quote, "conditions", []) or []),
-        "exchange": getattr(quote, "bid_exchange", None)
-        or getattr(quote, "ask_exchange", None),
+        "bid_exchange": getattr(quote, "bid_exchange", None),
+        "ask_exchange": getattr(quote, "ask_exchange", None),
         "tape": getattr(quote, "tape", None),
         "price": None,
         "size": None,
@@ -68,6 +68,9 @@ def trade_to_record(trade: dict[str, Any]) -> dict[str, Any]:
     """
     Create a safe dict with all the info of trade.
     """
+    print(
+        f"QUOTE {getattr(trade, 'symbol')} PRICE : {getattr(trade, 'price')} SIZE : {_safe_float(getattr(trade, 'size'))}"
+    )
     return {
         "symbol": getattr(trade, "symbol"),
         "price": _safe_float(getattr(trade, "price", None)),
@@ -80,6 +83,8 @@ def trade_to_record(trade: dict[str, Any]) -> dict[str, Any]:
         "ask_price": None,
         "bid_size": None,
         "ask_size": None,
+        "bid_exchange": None,
+        "ask_exchange": None,
     }
 
 
@@ -96,6 +101,7 @@ class ProducerConfig:
     schema_registry_url: str = "http://localhost:8081"
     quotes_topic: str = "alpaca_quotes"
     trades_topic: str = "alpaca_trades"
+    normalized_trade: str = "normalized_trade"
     data_feed: DataFeed = DataFeed.IEX
 
     @classmethod

@@ -8,9 +8,13 @@
     { "name": "size", "type": ["null", "double"], "default": null },
     { "name": "bid_price", "type": ["null", "double"], "default": null },
     { "name": "ask_price", "type": ["null", "double"], "default": null },
+    { "name": "bid_size", "type": ["null", "double"], "default": null },
+    { "name": "ask_size", "type": ["null", "double"], "default": null },
     { "name": "timestamp", "type": "long", "logicalType": "timestamp-millis" },
     { "name": "conditions", "type": {"type": "array", "items": "string"}, "default": [] },
     { "name": "exchange", "type": ["null", "string"], "default": null },
+    { "name": "bid_exchange", "type": ["null", "string"], "default": null },
+    { "name": "ask_exchange", "type": ["null", "string"], "default": null },
     { "name": "tape", "type": ["null", "string"], "default": null }
   ]
 }

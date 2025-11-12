@@ -22,7 +22,8 @@ if not logger.handlers:
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
-SCHEMA_FILE = PROJECT_ROOT / "src/producer/trade.avsc"
+SCHEMA_TRADE = PROJECT_ROOT / "src/schemas/trades.avsc"
+SCHEMA_QUOTE = PROJECT_ROOT / "src/schemas/quotes.avsc"
 REQUIRED_ENV_KEYS = ("API_KEY_MARKET", "API_SECRET_ALPACA_MARKET")
 
 
@@ -44,11 +45,12 @@ def _load_schema(schema_path: Path) -> str:
     return schema_str
 
 
-def quote_to_record(quote: dict[str, Any]) -> dict[str, Any]:
+def quote_to_record(quote: dict[str, Any], type: str) -> dict[str, Any]:
     """
     Create a safe dict with all the info of quote.
     """
     return {
+        "type": type,
         "symbol": getattr(quote, "symbol"),
         "bid_price": _safe_float(getattr(quote, "bid_price", None)),
         "ask_price": _safe_float(getattr(quote, "ask_price", None)),
@@ -59,19 +61,18 @@ def quote_to_record(quote: dict[str, Any]) -> dict[str, Any]:
         "bid_exchange": getattr(quote, "bid_exchange", None),
         "ask_exchange": getattr(quote, "ask_exchange", None),
         "tape": getattr(quote, "tape", None),
-        "price": None,
-        "size": None,
     }
 
 
-def trade_to_record(trade: dict[str, Any]) -> dict[str, Any]:
+def trade_to_record(trade: dict[str, Any], type: str) -> dict[str, Any]:
     """
     Create a safe dict with all the info of trade.
     """
-    print(
-        f"QUOTE {getattr(trade, 'symbol')} PRICE : {getattr(trade, 'price')} SIZE : {_safe_float(getattr(trade, 'size'))}"
-    )
+    # print(
+    #     f"QUOTE {getattr(trade, 'symbol')} PRICE : {getattr(trade, 'price')} SIZE : {_safe_float(getattr(trade, 'size'))}"
+    # )
     return {
+        "type": type,
         "symbol": getattr(trade, "symbol"),
         "price": _safe_float(getattr(trade, "price", None)),
         "size": _safe_float(getattr(trade, "size", None)),
@@ -79,12 +80,6 @@ def trade_to_record(trade: dict[str, Any]) -> dict[str, Any]:
         "conditions": list(getattr(trade, "conditions", []) or []),
         "exchange": getattr(trade, "exchange", None),
         "tape": getattr(trade, "tape", None),
-        "bid_price": None,
-        "ask_price": None,
-        "bid_size": None,
-        "ask_size": None,
-        "bid_exchange": None,
-        "ask_exchange": None,
     }
 
 
@@ -99,6 +94,10 @@ class ProducerConfig:
     api_secret: str
     bootstrap_servers: str = "localhost:9092"
     schema_registry_url: str = "http://localhost:8081"
+    batch_size: int = 1048576
+    linger_ms: int = 200
+    compression: str = "snappy"
+    poll_interval: int = 100
     quotes_topic: str = "alpaca_quotes"
     trades_topic: str = "alpaca_trades"
     normalized_trade: str = "normalized_trade"
@@ -140,8 +139,12 @@ def build_kafka_producer(
             "bootstrap.servers": config.bootstrap_servers,
             "key.serializer": StringSerializer("utf_8"),
             "value.serializer": avro_serializer,
+            "batch.size": config.batch_size,
+            "linger.ms": config.linger_ms,
+            "compression.type": config.compression,
             "acks": "all",
             "retries": 5,
+            "max.in.flight.requests.per.connection": 5,
         }
     )
 
@@ -154,22 +157,51 @@ class AlpacaKafkaProducer:
     def __init__(
         self,
         config: ProducerConfig,
-        schema_path: Path = SCHEMA_FILE,
+        type: str,
+        schema_trade: Path = SCHEMA_TRADE,
+        schema_quote: Path = SCHEMA_QUOTE,
     ):
         """
         Args:
             config: Configuration Kafka + Alpaca (immuable).
-            schema_path: Path to avro schema.
+            schema_trade: Path to avro schema.
         """
         self._config = config
-        self._producer = build_kafka_producer(config, schema_path)
+        self._type = type
+        self._producers = {
+            "trade": {
+                "producer": build_kafka_producer(config, schema_trade),
+                "count": 0,
+                "name": "trade",
+            },
+            "quote": {
+                "producer": build_kafka_producer(config, schema_quote),
+                "count": 0,
+                "name": "quote",
+            },
+        }
 
-    def _produce(self, topic: str, key: str, value: dict[str, object]) -> None:
+    def _produce(
+        self, producer_key: str, topic: str, key: str, value: dict[str, object]
+    ) -> None:
         """
         Send one message to Kafka.
         """
-        self._producer.produce(topic=topic, key=key, value=value, on_delivery=self._ack)
-        self._producer.poll(0)
+        producer_entry = self._producers[producer_key]
+        producer = producer_entry["producer"]
+        try:
+            producer.produce(topic=topic, key=key, value=value, on_delivery=self._ack)
+            producer_entry["count"] += 1
+
+            if producer_entry["count"] % self._config.poll_interval == 0:
+                producer.poll(0)
+        except BufferError:
+            logger.warning(
+                "Producer buffer full for %s messages, flushing...",
+                producer_entry["name"],
+            )
+            producer.poll(1)
+            self._produce(producer_key, topic, key, value)
 
     @staticmethod
     def _ack(err, msg) -> None:
@@ -187,15 +219,15 @@ class AlpacaKafkaProducer:
         """
         Get a raw Quote from Alpaca, convert it and send it.
         """
-        record = quote_to_record(quote)
-        self._produce(self._config.quotes_topic, quote.symbol, record)
+        record = quote_to_record(quote, self._type)
+        self._produce("quote", self._config.quotes_topic, quote.symbol, record)
 
     async def on_trade(self, trade: dict[str, Any]) -> None:
         """
         Get a raw Trade from Alpaca, convert it and send it.
         """
-        record = trade_to_record(trade)
-        self._produce(self._config.trades_topic, trade.symbol, record)
+        record = trade_to_record(trade, self._type)
+        self._produce("trade", self._config.trades_topic, trade.symbol, record)
 
     def run(self, symbols: list[str]) -> None:
         """
@@ -218,14 +250,30 @@ class AlpacaKafkaProducer:
             self._config.quotes_topic,
             self._config.trades_topic,
         )
-        stream.run()
+        try:
+            stream.run()
+        except KeyboardInterrupt:
+            logger.info("Stopping stream")
+        finally:
+            logger.info("Flushing remaining messages")
+            for producer_key, producer_entry in self._producers.items():
+                remaining_msg = producer_entry["producer"].flush(timeout=10)
+                if remaining_msg > 0:
+                    logger.warning(
+                        "%s producer: %s messages could not be delivered",
+                        producer_key,
+                        remaining_msg,
+                    )
+            logger.info("Producers closed")
 
 
-def run(symbols: list[str]) -> None:
+def run(symbols: list[str], type: str) -> None:
+    # gere les différents type style OptionsFeed et CryptoFeed
     config = ProducerConfig.from_env()
-    producer = AlpacaKafkaProducer(config)
-    producer.run(symbols)
+    if type == "stock":
+        producer = AlpacaKafkaProducer(config, type)
+        producer.run(symbols)
 
 
 if __name__ == "__main__":
-    run(["AAPL"])
+    run(["AAPL"], "stock")

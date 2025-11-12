@@ -1,0 +1,15 @@
+{
+"type": "record",
+"name": "MarketEvent",
+"namespace": "quant.stream",
+"fields": [
+    { "name": "type", "type": "string" },
+    { "name": "symbol", "type": "string" },
+    { "name": "price", "type": ["null", "double"], "default": null },
+    { "name": "size", "type": ["null", "double"], "default": null },
+    { "name": "timestamp", "type": "long", "logicalType": "timestamp-millis" },
+    { "name": "conditions", "type": {"type": "array", "items": "string"}, "default": [] },
+    { "name": "exchange", "type": ["null", "string"], "default": null },
+    { "name": "tape", "type": ["null", "string"], "default": null }
+  ]
+}

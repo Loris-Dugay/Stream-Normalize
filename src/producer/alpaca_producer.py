@@ -1,3 +1,4 @@
+import json
 import logging
 from collections import defaultdict
 from dataclasses import dataclass
@@ -45,6 +46,54 @@ def _load_schema(schema_path: Path) -> str:
     schema_str = schema_path.read_text()
     _ = avro.schema.parse(schema_str)
     return schema_str
+
+
+class MetricsTracker:
+    """
+    Minimal metrics helper to keep structured counters and aggregates.
+    """
+
+    def __init__(self, log: logging.Logger):
+        self._log = log
+        self._latencies: dict[str, dict[str, float | int]] = defaultdict(
+            lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0}
+        )
+        self._error_counts: dict[str, int] = defaultdict(int)
+        self._batch_sizes: dict[str, list[int]] = defaultdict(list)
+
+    def record_latency(self, producer_key: str, latency_ms: float) -> None:
+        stats = self._latencies[producer_key]
+        stats["count"] += 1
+        stats["total_ms"] += latency_ms
+        stats["max_ms"] = max(stats["max_ms"], latency_ms)
+        self._log.debug(
+            "metrics.produce_latency",
+            extra={
+                "producer": producer_key,
+                "latency_ms": round(latency_ms, 3),
+                "avg_ms": round(stats["total_ms"] / stats["count"], 3),
+                "max_ms": round(stats["max_ms"], 3),
+            },
+        )
+
+    def record_batch(self, producer_key: str, size: int, symbol: str) -> None:
+        self._batch_sizes[producer_key].append(size)
+        self._log.info(
+            "metrics.batch_flush",
+            extra={
+                "producer": producer_key,
+                "symbol": symbol,
+                "batch_size": size,
+                "total_batches": len(self._batch_sizes[producer_key]),
+            },
+        )
+
+    def record_error(self, error_type: str, **details: Any) -> None:
+        self._error_counts[error_type] += 1
+        self._log.warning(
+            "metrics.error",
+            extra={"error_type": error_type, "count": self._error_counts[error_type], **details},
+        )
 
 
 def quote_to_record(quote: dict[str, Any], event_type: str) -> dict[str, Any]:
@@ -107,6 +156,10 @@ class ProducerConfig:
     linger_ms: int = 5
     poll_interval: int = 10
     data_feed: DataFeed = DataFeed.IEX
+    max_buffer_retries: int = 3
+    enable_dead_letter: bool = False
+    dead_letter_topic: str = "alpaca_dead_letter"
+    dead_letter_use_json: bool = True
     schema_registry_client: SchemaRegistryClient = SchemaRegistryClient(
         {"url": schema_registry_url}
     )
@@ -176,6 +229,10 @@ class AlpacaKafkaProducer:
         self._config = config
         self._type = type
         now = time()
+        self._metrics = MetricsTracker(logger)
+        self._dead_letter_producer = (
+            self._build_dead_letter_producer() if config.enable_dead_letter else None
+        )
         self._producers = {
             "trade": {
                 "producer": build_kafka_producer(config, schema_trade),
@@ -205,6 +262,30 @@ class AlpacaKafkaProducer:
             ),
         }
 
+    @staticmethod
+    def _json_serializer(value: dict[str, Any], _ctx) -> bytes:
+        return json.dumps(value).encode("utf-8")
+
+    def _build_dead_letter_producer(self) -> SerializingProducer:
+        if not self._config.dead_letter_use_json:
+            logger.warning(
+                "dead_letter_use_json is disabled, but no Avro schema is provided. Falling back to JSON serializer."
+            )
+        logger.info(
+            "Initializing dead letter producer (topic=%s, json=%s)",
+            self._config.dead_letter_topic,
+            self._config.dead_letter_use_json,
+        )
+        return SerializingProducer(
+            {
+                "bootstrap.servers": self._config.bootstrap_servers,
+                "key.serializer": StringSerializer("utf_8"),
+                "value.serializer": self._json_serializer,
+                "compression.type": self._config.compression,
+                "acks": "all",
+            }
+        )
+
     def _produce(
         self, producer_key: str, topic: str, key: str, value: dict[str, object]
     ) -> None:
@@ -213,19 +294,55 @@ class AlpacaKafkaProducer:
         """
         producer_entry = self._producers[producer_key]
         producer = producer_entry["producer"]
-        try:
-            producer.produce(topic=topic, key=key, value=value, on_delivery=self._ack)
-            producer_entry["count"] += 1
+        attempts = 0
+        start_time = time()
+        while True:
+            attempts += 1
+            try:
+                producer.produce(
+                    topic=topic, key=key, value=value, on_delivery=self._ack
+                )
+                producer_entry["count"] += 1
 
-            if producer_entry["count"] % self._config.poll_interval == 0:
-                producer.poll(0)
-        except BufferError:
-            logger.warning(
-                "Producer buffer full for %s messages, flushing...",
-                producer_entry["name"],
-            )
-            producer.poll(1)
-            self._produce(producer_key, topic, key, value)
+                if producer_entry["count"] % self._config.poll_interval == 0:
+                    producer.poll(0)
+
+                elapsed_ms = (time() - start_time) * 1000
+                self._metrics.record_latency(producer_key, elapsed_ms)
+                return
+            except BufferError:
+                self._metrics.record_error(
+                    "buffer_error", producer=producer_entry["name"], attempt=attempts
+                )
+                logger.warning(
+                    "Producer buffer full for %s messages (attempt %s/%s), flushing...",
+                    producer_entry["name"],
+                    attempts,
+                    self._config.max_buffer_retries,
+                )
+                producer.poll(1)
+                if attempts >= self._config.max_buffer_retries:
+                    logger.error(
+                        "Max buffer retries reached for %s, sending to dead letter if enabled",
+                        producer_entry["name"],
+                    )
+                    self._handle_dead_letter(topic, key, value, "BufferError")
+                    return
+            except Exception as exc:  # noqa: BLE001
+                self._metrics.record_error(
+                    "produce_exception",
+                    producer=producer_entry["name"],
+                    attempt=attempts,
+                    exc_type=type(exc).__name__,
+                )
+                logger.exception(
+                    "Error producing %s message (attempt %s): %s",
+                    producer_entry["name"],
+                    attempts,
+                    exc,
+                )
+                self._handle_dead_letter(topic, key, value, str(exc))
+                return
 
     def _flush_batch(self, producer_key: str, symbol: str) -> None:
         buffer = self._buffers[producer_key][symbol]
@@ -244,6 +361,7 @@ class AlpacaKafkaProducer:
             f"{self._type}_{producer_key}",
             batch_payload,
         )
+        self._metrics.record_batch(producer_key, len(batch_payload["events"]), symbol)
         buffer["records"].clear()
         buffer["last_flush"] = time()
 
@@ -288,6 +406,56 @@ class AlpacaKafkaProducer:
         record = trade_to_record(trade, self._type)
         self._produce("trade", self._config.trades_topic, record["symbol"], record)
 
+    def _handle_dead_letter(
+        self, failed_topic: str, failed_key: str, value: dict[str, Any], reason: str
+    ) -> None:
+        payload = {
+            "failed_topic": failed_topic,
+            "failed_key": failed_key,
+            "reason": reason,
+            "timestamp": _to_millis(datetime.now(ZoneInfo("America/New_York"))),
+            "payload": value,
+        }
+        if not self._dead_letter_producer:
+            logger.error(
+                "Dropping record after retries exhausted (dead letter disabled)",
+                extra={"topic": failed_topic, "reason": reason},
+            )
+            self._metrics.record_error(
+                "dropped_record", topic=failed_topic, reason=reason
+            )
+            return
+
+        try:
+            self._dead_letter_producer.produce(
+                topic=self._config.dead_letter_topic,
+                key=failed_key,
+                value=payload,
+                on_delivery=self._ack,
+            )
+            self._dead_letter_producer.poll(0)
+            self._metrics.record_error("dead_letter_sent", topic=failed_topic)
+        except BufferError:
+            self._metrics.record_error(
+                "dead_letter_buffer_error", topic=self._config.dead_letter_topic
+            )
+            logger.warning(
+                "Dead letter buffer is full, attempting to flush (topic=%s)",
+                self._config.dead_letter_topic,
+            )
+            self._dead_letter_producer.poll(1)
+        except Exception as exc:  # noqa: BLE001
+            self._metrics.record_error(
+                "dead_letter_failure",
+                topic=self._config.dead_letter_topic,
+                exc_type=type(exc).__name__,
+            )
+            logger.exception(
+                "Failed to send record to dead letter topic %s: %s",
+                self._config.dead_letter_topic,
+                exc,
+            )
+
     def run(self, symbols: list[str]) -> None:
         """
         Start to get data from Alpaca based on symbols given.
@@ -325,6 +493,13 @@ class AlpacaKafkaProducer:
                         "%s producer: %s messages could not be delivered",
                         producer_key,
                         remaining_msg,
+                    )
+            if self._dead_letter_producer:
+                remaining_dead_letters = self._dead_letter_producer.flush(timeout=10)
+                if remaining_dead_letters > 0:
+                    logger.warning(
+                        "dead_letter producer: %s messages could not be delivered",
+                        remaining_dead_letters,
                     )
             logger.info("Producers closed")
 

@@ -3,6 +3,7 @@
 "name": "MarketEvent",
 "namespace": "quant.stream",
 "fields": [
+    { "name": "id", "type": "string"},
     { "name": "symbol", "type": "string" },
     { "name": "price", "type": ["null", "double"], "default": null },
     { "name": "size", "type": ["null", "double"], "default": null },

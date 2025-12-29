@@ -1,13 +1,15 @@
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any
-
 from datetime import datetime
+from pathlib import Path
+from time import time
+from typing import Any
+from zoneinfo import ZoneInfo
 
+import avro.schema
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
-import avro.schema
 from confluent_kafka import SerializingProducer
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroSerializer
@@ -45,12 +47,12 @@ def _load_schema(schema_path: Path) -> str:
     return schema_str
 
 
-def quote_to_record(quote: dict[str, Any], type: str) -> dict[str, Any]:
+def quote_to_record(quote: dict[str, Any], event_type: str) -> dict[str, Any]:
     """
     Create a safe dict with all the info of quote.
     """
     return {
-        "type": type,
+        "type": event_type,
         "symbol": getattr(quote, "symbol"),
         "bid_price": _safe_float(getattr(quote, "bid_price", None)),
         "ask_price": _safe_float(getattr(quote, "ask_price", None)),
@@ -64,7 +66,7 @@ def quote_to_record(quote: dict[str, Any], type: str) -> dict[str, Any]:
     }
 
 
-def trade_to_record(trade: dict[str, Any], type: str) -> dict[str, Any]:
+def trade_to_record(trade: dict[str, Any], event_type: str) -> dict[str, Any]:
     """
     Create a safe dict with all the info of trade.
     """
@@ -72,7 +74,7 @@ def trade_to_record(trade: dict[str, Any], type: str) -> dict[str, Any]:
     #     f"QUOTE {getattr(trade, 'symbol')} PRICE : {getattr(trade, 'price')} SIZE : {_safe_float(getattr(trade, 'size'))}"
     # )
     return {
-        "type": type,
+        "type": event_type,
         "symbol": getattr(trade, "symbol"),
         "price": _safe_float(getattr(trade, "price", None)),
         "size": _safe_float(getattr(trade, "size", None)),
@@ -94,14 +96,20 @@ class ProducerConfig:
     api_secret: str
     bootstrap_servers: str = "localhost:9092"
     schema_registry_url: str = "http://localhost:8081"
-    batch_size: int = 1048576
-    linger_ms: int = 200
     compression: str = "snappy"
-    poll_interval: int = 100
-    quotes_topic: str = "alpaca_quotes"
+    quotes_topic: str = "alpaca_quotes_V2"
     trades_topic: str = "alpaca_trades"
     normalized_trade: str = "normalized_trade"
+    batch_size: int = 1048576
+    min_records_per_batch: int = 10
+    max_records_per_batch: int = 200
+    max_delay_ms: int = 200
+    linger_ms: int = 5
+    poll_interval: int = 10
     data_feed: DataFeed = DataFeed.IEX
+    schema_registry_client: SchemaRegistryClient = SchemaRegistryClient(
+        {"url": schema_registry_url}
+    )
 
     @classmethod
     def from_env(cls, env_path: Path = ENV_FILE, **overrides):
@@ -130,9 +138,8 @@ def build_kafka_producer(
     Build the Kafka producer.
     """
     schema_str = _load_schema(schema_path)
-    schema_registry_client = SchemaRegistryClient({"url": config.schema_registry_url})
     avro_serializer = AvroSerializer(
-        schema_registry_client=schema_registry_client, schema_str=schema_str
+        schema_registry_client=config.schema_registry_client, schema_str=schema_str
     )
     return SerializingProducer(
         {
@@ -168,6 +175,7 @@ class AlpacaKafkaProducer:
         """
         self._config = config
         self._type = type
+        now = time()
         self._producers = {
             "trade": {
                 "producer": build_kafka_producer(config, schema_trade),
@@ -179,6 +187,22 @@ class AlpacaKafkaProducer:
                 "count": 0,
                 "name": "quote",
             },
+        }
+        self._buffers = {
+            "trade": defaultdict(
+                lambda: {
+                    "records": [],
+                    "last_flush": now,
+                    "topic": self._config.trades_topic,
+                }
+            ),
+            "quote": defaultdict(
+                lambda: {
+                    "records": [],
+                    "last_flush": now,
+                    "topic": self._config.quotes_topic,
+                }
+            ),
         }
 
     def _produce(
@@ -203,6 +227,41 @@ class AlpacaKafkaProducer:
             producer.poll(1)
             self._produce(producer_key, topic, key, value)
 
+    def _flush_batch(self, producer_key: str, symbol: str) -> None:
+        buffer = self._buffers[producer_key][symbol]
+        if not buffer["records"]:
+            return
+
+        batch_payload = {
+            "batch_type": f"{self._type}_{producer_key}",
+            "batch_ts": _to_millis(datetime.now(ZoneInfo("America/New_York"))),
+            "count": len(buffer["records"]),
+            "events": list(buffer["records"]),
+        }
+        self._produce(
+            producer_key,
+            buffer["topic"],
+            f"{self._type}_{producer_key}",
+            batch_payload,
+        )
+        buffer["records"].clear()
+        buffer["last_flush"] = time()
+
+    def _queue_record(
+        self, producer_key: str, symbol: str, record: dict[str, Any]
+    ) -> None:
+        buffers = self._buffers[producer_key]
+        buffer = buffers[symbol]
+        buffer["records"].append(record)
+        time_since_flush = time() - buffer["last_flush"]
+
+        if len(buffer["records"]) >= self._config.max_records_per_batch:
+            self._flush_batch(producer_key, symbol)
+            return
+        if time_since_flush * 1000 >= self._config.max_delay_ms:
+            self._flush_batch(producer_key, symbol)
+            return
+
     @staticmethod
     def _ack(err, msg) -> None:
         """
@@ -220,14 +279,14 @@ class AlpacaKafkaProducer:
         Get a raw Quote from Alpaca, convert it and send it.
         """
         record = quote_to_record(quote, self._type)
-        self._produce("quote", self._config.quotes_topic, quote.symbol, record)
+        self._queue_record("quote", record["symbol"], record)
 
     async def on_trade(self, trade: dict[str, Any]) -> None:
         """
         Get a raw Trade from Alpaca, convert it and send it.
         """
         record = trade_to_record(trade, self._type)
-        self._produce("trade", self._config.trades_topic, trade.symbol, record)
+        self._produce("trade", self._config.trades_topic, record["symbol"], record)
 
     def run(self, symbols: list[str]) -> None:
         """
@@ -256,6 +315,9 @@ class AlpacaKafkaProducer:
             logger.info("Stopping stream")
         finally:
             logger.info("Flushing remaining messages")
+            for stream_type, buffers in self._buffers.items():  # quote / trade
+                for symbol in list(buffers.keys()):
+                    self._flush_batch(stream_type, symbol)
             for producer_key, producer_entry in self._producers.items():
                 remaining_msg = producer_entry["producer"].flush(timeout=10)
                 if remaining_msg > 0:
@@ -276,4 +338,4 @@ def run(symbols: list[str], type: str) -> None:
 
 
 if __name__ == "__main__":
-    run(["AAPL"], "stock")
+    run(["AAPL", "TSLA"], "stock")

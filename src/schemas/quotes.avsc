@@ -1,18 +1,33 @@
 {
-"type": "record",
-"name": "MarketEvent",
-"namespace": "quant.stream",
-"fields": [
-    { "name": "type", "type": "string" },
-    { "name": "symbol", "type": "string" },
-    { "name": "bid_price", "type": ["null", "double"], "default": null },
-    { "name": "ask_price", "type": ["null", "double"], "default": null },
-    { "name": "bid_size", "type": ["null", "double"], "default": null },
-    { "name": "ask_size", "type": ["null", "double"], "default": null },
-    { "name": "timestamp", "type": "long", "logicalType": "timestamp-millis" },
-    { "name": "conditions", "type": {"type": "array", "items": "string"}, "default": [] },
-    { "name": "bid_exchange", "type": ["null", "string"], "default": null },
-    { "name": "ask_exchange", "type": ["null", "string"], "default": null },
-    { "name": "tape", "type": ["null", "string"], "default": null }
+  "type": "record",
+  "name": "QuoteBatch",
+  "namespace": "quant.stream",
+  "fields": [
+    { "name": "batch_type", "type": "string" },
+    { "name": "batch_ts", "type": "long", "logicalType": "timestamp-millis" },
+    { "name": "count", "type": "int" },
+    {  "name": "events",
+      "type": {
+        "type": "array",
+        "items": {
+          "type": "record",
+          "name": "QuoteEvent",
+          "fields": [
+            { "name": "type", "type": "string" },
+            { "name": "symbol", "type": "string" },
+            { "name": "bid_price", "type": ["null", "double"], "default": null },
+            { "name": "ask_price", "type": ["null", "double"], "default": null },
+            { "name": "bid_size", "type": ["null", "double"], "default": null },
+            { "name": "ask_size", "type": ["null", "double"], "default": null },
+            { "name": "timestamp", "type": "long", "logicalType": "timestamp-millis" },
+            { "name": "conditions", "type": { "type": "array", "items": "string" }, "default": [] },
+            { "name": "bid_exchange", "type": ["null", "string"], "default": null },
+            { "name": "ask_exchange", "type": ["null", "string"], "default": null },
+            { "name": "tape", "type": ["null", "string"], "default": null }
+          ]
+        }
+      },
+      "default": []
+    }
   ]
 }

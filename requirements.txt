@@ -1,0 +1,5 @@
+polars==1.34.0
+alpaca-py>=0.43
+confluent-kafka[avro,schema-registry]>=2.6
+kafka-python>=2.0.2
+python-dotenv

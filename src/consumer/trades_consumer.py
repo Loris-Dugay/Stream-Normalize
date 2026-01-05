@@ -1,10 +1,15 @@
 import json
 import logging
+import signal
+import time
 import uuid
+from ast import ExceptHandler
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from threading import Event
+from time import perf_counter
+from typing import Any, List, Tuple
 from zoneinfo import ZoneInfo
 
 import avro.schema
@@ -15,7 +20,7 @@ from confluent_kafka.schema_registry.avro import AvroDeserializer
 
 from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
 from src.tools.config_parser import load_config
-from src.tools.db_connector import connect
+from src.tools.db_connector import connect, get_connection
 
 logger = logging.getLogger(__name__)
 
@@ -60,71 +65,156 @@ def build_redis(config: ConsumerConfig):
     )
 
 
-def _connect_db():
-    config_db = load_config(PROJECT_ROOT / "src/tools/database.ini")
-    return connect(config_db)
+class TradeBatchWriter:
+    def __init__(self, batch_size: int = 50, flush_interval_s: float = 1.0):
+        self._batch: List[Tuple[dict[str, Any], dict[str, Any]]] = []
+        self.batch_size = batch_size
+        self.flush_interval_s = flush_interval_s
+        self.insert_failures = 0
+        self.last_flush_latency_ms: float | None = None
+        self._last_flush = perf_counter()
+
+    def enqueue(self, trade_normalized: dict[str, Any], quote_used: dict[str, Any]):
+        self._batch.append((trade_normalized, quote_used))
+        self.flush()
+
+    def flush(self, force: bool = False) -> None:
+        if not self._batch:
+            return
+        now = perf_counter()
+        if not force and len(self._batch) < self.batch_size:
+            if now - self._last_flush < self.flush_interval_s:
+                return
+
+        start_time = now
+        try:
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    for trade_normalized, quote_used in self._batch:
+                        self._insert_trade(cur, trade_normalized)
+                        self._insert_quote(cur, quote_used)
+                conn.commit()
+            self.last_flush_latency_ms = (perf_counter() - start_time) * 1000
+            logger.info(
+                "Flushed %s trade rows (%.2f ms)",
+                len(self._batch),
+                self.last_flush_latency_ms,
+            )
+            self._last_flush = perf_counter()
+        except Exception as exc:
+            self.insert_failures += len(self._batch)
+            logger.exception(
+                "Failed to flush %s trades/quotes batch: %s", len(self._batch), exc
+            )
+            # Keep batch for retry on next enqueue.
+        else:
+            self._batch.clear()
+
+    def _insert_quote(self, cursor, quote_used: dict[str, Any]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO quotes_used (id, time, symbol, bid_price, ask_price, bid_size, ask_size)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                quote_used["id"],
+                _totimestampz(quote_used["timestamp"]),
+                quote_used["symbol"],
+                quote_used["bid_price"],
+                quote_used["ask_price"],
+                quote_used["bid_size"],
+                quote_used["ask_size"],
+            ),
+        )
+
+    def _insert_trade(self, cursor, trade_normalized: dict[str, Any]) -> None:
+        cursor.execute(
+            """
+            INSERT INTO trades_normalized (id, time, symbol, price, size, mid_price, spread_bps,
+            imbalance, microprice, trade_over_microprice, is_stale)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                trade_normalized["id"],
+                _totimestampz(trade_normalized["timestamp"]),
+                trade_normalized["symbol"],
+                trade_normalized["price"],
+                trade_normalized["size"],
+                trade_normalized["mid_price"],
+                trade_normalized["spread_bps"],
+                trade_normalized["imbalance"],
+                trade_normalized["microprice"],
+                trade_normalized["trade_over_microprice"],
+                trade_normalized["is_stale"],
+            ),
+        )
 
 
-def _insert_quotes_used(quote_used):
-    conn = _connect_db()
-    cur = conn.cursor()
-
-    id = quote_used["id"]
-    time = _totimestampz(quote_used["timestamp"])
-    symbol = quote_used["symbol"]
-    bid_price = quote_used["bid_price"]
-    ask_price = quote_used["ask_price"]
-    bid_size = quote_used["bid_size"]
-    ask_size = quote_used["ask_size"]
-
-    cur.execute(
-        """
-        INSERT INTO quotes_used (id, time, symbol, bid_price, ask_price, bid_size, ask_size)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """,
-        (id, time, symbol, bid_price, ask_price, bid_size, ask_size),
-    )
-    conn.commit()
+# def _connect_db():
+#     config_db = load_config(PROJECT_ROOT / "src/tools/database.ini")
+#     return connect(config_db)
 
 
-def _insert_trades_normalized(trade_normalized):
-    conn = _connect_db()
-    cur = conn.cursor()
+# def _insert_quotes_used(quote_used):
+#     conn = _connect_db()
+#     cur = conn.cursor()
 
-    id = trade_normalized["id"]
-    time = _totimestampz(trade_normalized["timestamp"])
-    symbol = trade_normalized["symbol"]
-    price = trade_normalized["price"]
-    size = trade_normalized["size"]
-    mid_price = trade_normalized["mid_price"]
-    spread_bps = trade_normalized["spread_bps"]
-    imbalance = trade_normalized["imbalance"]
-    microprice = trade_normalized["microprice"]
-    trade_over_microprice = trade_normalized["trade_over_microprice"]
-    is_stale = trade_normalized["is_stale"]
+#     id = quote_used["id"]
+#     time = _totimestampz(quote_used["timestamp"])
+#     symbol = quote_used["symbol"]
+#     bid_price = quote_used["bid_price"]
+#     ask_price = quote_used["ask_price"]
+#     bid_size = quote_used["bid_size"]
+#     ask_size = quote_used["ask_size"]
 
-    cur.execute(
-        """
-        INSERT INTO trades_normalized (id, time, symbol, price, size, mid_price, spread_bps,
-        imbalance, microprice, trade_over_microprice, is_stale)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """,
-        (
-            id,
-            time,
-            symbol,
-            price,
-            size,
-            mid_price,
-            spread_bps,
-            imbalance,
-            microprice,
-            trade_over_microprice,
-            is_stale,
-        ),
-    )
+#     cur.execute(
+#         """
+#         INSERT INTO quotes_used (id, time, symbol, bid_price, ask_price, bid_size, ask_size)
+#         VALUES (%s, %s, %s, %s, %s, %s, %s)
+#         """,
+#         (id, time, symbol, bid_price, ask_price, bid_size, ask_size),
+#     )
+#     conn.commit()
 
-    conn.commit()
+
+# def _insert_trades_normalized(trade_normalized):
+#     conn = _connect_db()
+#     cur = conn.cursor()
+
+#     id = trade_normalized["id"]
+#     time = _totimestampz(trade_normalized["timestamp"])
+#     symbol = trade_normalized["symbol"]
+#     price = trade_normalized["price"]
+#     size = trade_normalized["size"]
+#     mid_price = trade_normalized["mid_price"]
+#     spread_bps = trade_normalized["spread_bps"]
+#     imbalance = trade_normalized["imbalance"]
+#     microprice = trade_normalized["microprice"]
+#     trade_over_microprice = trade_normalized["trade_over_microprice"]
+#     is_stale = trade_normalized["is_stale"]
+
+#     cur.execute(
+#         """
+#         INSERT INTO trades_normalized (id, time, symbol, price, size, mid_price, spread_bps,
+#         imbalance, microprice, trade_over_microprice, is_stale)
+#         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+#         """,
+#         (
+#             id,
+#             time,
+#             symbol,
+#             price,
+#             size,
+#             mid_price,
+#             spread_bps,
+#             imbalance,
+#             microprice,
+#             trade_over_microprice,
+#             is_stale,
+#         ),
+#     )
+
+#     conn.commit()
 
 
 def build_kafka_consumer(
@@ -140,6 +230,7 @@ def build_kafka_consumer(
             "bootstrap.servers": config.bootstrap_servers,
             "group.id": config.group_id,
             "auto.offset.reset": config.auto_offset_reset,
+            "enable.auto.commit": False,
             "value.deserializer": deserializer,
         }
     )
@@ -158,6 +249,10 @@ class AlpacaKafkaConsumer:
             ProducerConfig.from_env(), normalized_schema
         )
         self._cache = build_redis(config)
+        self._db_config = load_config(PROJECT_ROOT / "src/tools/database.ini")
+        self._pool = connect(self._db_config)
+        self._db_writer = TradeBatchWriter(batch_size=50)
+        self._stop_event = Event()
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -224,6 +319,16 @@ class AlpacaKafkaConsumer:
         id = f"{date_str}_{partition}_{offset}_{uuid.uuid4()}"
         return id
 
+    def _handle_signal(self, signum, _frame) -> None:
+        logger.info("Received signal %s, shutting down trade consumer", signum)
+        self._stop_event.set()
+
+    def _commit_offset(self, msg) -> None:
+        try:
+            self._consumer.commit(message=msg, asynchronous=False)
+        except Exception as err:  # pragma: no cover - logging path
+            logger.error("Failed to commit offset: %s", err)
+
     def _centralize_compute(self, trade, last_quote, partition, offset):
         symbol = trade["symbol"]
         price = trade["price"]
@@ -281,34 +386,78 @@ class AlpacaKafkaConsumer:
             raise ValueError("At least one topic is required to receive stream data")
         consumer = self._consume(topics)
 
-        while True:
-            msg = consumer.poll(1)
-            if msg is None or msg.error():
-                continue
-            if msg.topic() == "alpaca_trades":
-                partition = msg.partition()
-                offset = msg.offset()
-                data_trade = msg.value()
-                key = f"last:{data_trade['symbol']}"
-                exists = self._cache.exists(key)
-                if not exists:
+        signal.signal(signal.SIGINT, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+
+        backoff_seconds = 1
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    msg = consumer.poll(1)
+                except Exception as err:
+                    logger.exception("Error polling Kafka for trades: %s", err)
+                    time.sleep(backoff_seconds)
+                    backoff_seconds = min(backoff_seconds * 2, 30)
                     continue
-                last_quote = self._get_last_quote(data_trade["symbol"])
-                trade_normalized, quote_used = self._centralize_compute(
-                    data_trade, last_quote, partition, offset
-                )
-                self._normalized_trade.produce(
-                    topic=ProducerConfig.normalized_trade,
-                    key=trade_normalized["symbol"],
-                    value=trade_normalized,
-                    on_delivery=self._ack,
-                )
-                self._normalized_trade.poll(0)
-                _insert_trades_normalized(trade_normalized)
-                _insert_quotes_used(quote_used)
-                print(
-                    f"Trade reçu : {trade_normalized['symbol']} | {trade_normalized['price']} | {trade_normalized['size']} | {trade_normalized['timestamp']} | {trade_normalized['is_stale']}"
-                )
+
+                backoff_seconds = 1
+
+                if msg is None:
+                    continue
+                if msg.error():
+                    logger.warning("Kafka trade consumer error: %s", msg.error())
+                    continue
+                if msg.topic() == "alpaca_trades":
+                    partition = msg.partition()
+                    offset = msg.offset()
+                    data_trade = msg.value()
+                    key = f"last:{data_trade['symbol']}"
+                    exists = self._cache.exists(key)
+                    if not exists:
+                        self._commit_offset(msg)
+                        continue
+                    last_quote = self._get_last_quote(data_trade["symbol"])
+                    trade_normalized, quote_used = self._centralize_compute(
+                        data_trade, last_quote, partition, offset
+                    )
+                    self._normalized_trade.produce(
+                        topic=ProducerConfig.normalized_trade,
+                        key=trade_normalized["symbol"],
+                        value=trade_normalized,
+                        on_delivery=self._ack,
+                    )
+                    self._normalized_trade.poll(0)
+                    try:
+                        self._db_writer.enqueue(trade_normalized, quote_used)
+                    except Exception:
+                        logger.exception(
+                            "Failed to enqueue db writes for symbols %s",
+                            data_trade["symbol"],
+                        )
+                    print(
+                        f"Trade reçu : {trade_normalized['symbol']} | {trade_normalized['price']} | {trade_normalized['size']} | {trade_normalized['timestamp']} | {trade_normalized['is_stale']}"
+                    )
+                    self._commit_offset(msg)
+        finally:
+            try:
+                self._db_writer.flush(force=True)
+            except Exception as err:
+                logger.error("Error flushing db writer: %s", err)
+            try:
+                remaining = self._normalized_trade.flush(timeout=10)
+                if remaining:
+                    logger.warning("Trade producer flush left %s messages", remaining)
+            except Exception as err:  # pragma: no cover - logging path
+                logger.error("Error flushing trade producer: %s", err)
+            try:
+                self._consumer.close()
+            except Exception as err:  # pragma: no cover - logging path
+                logger.error("Error closing trade consumer: %s", err)
+            try:
+                self._cache.close()
+            except Exception as err:  # pragma: no cover - logging path
+                logger.error("Error closing Redis cache: %s", err)
 
 
 def run(topics: list[str]) -> None:

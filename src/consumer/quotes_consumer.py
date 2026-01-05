@@ -1,7 +1,10 @@
 import json
 import logging
+import signal
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import avro.schema
@@ -63,6 +66,7 @@ def build_kafka_consumer(
             "bootstrap.servers": config.bootstrap_servers,
             "group.id": config.group_id,
             "auto.offset.reset": config.auto_offset_reset,
+            "enable.auto.commit": False,
             "value.deserializer": deserializer,
         }
     )
@@ -81,6 +85,7 @@ class KafkaQuoteConsumer:
             ProducerConfig.from_env(), normalized_schema
         )
         self._cache = build_redis(config)
+        self._stop_event = Event()
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -117,18 +122,65 @@ class KafkaQuoteConsumer:
             "Delivered %s [%s] @ %s", msg.topic(), msg.partition(), msg.offset()
         )
 
+    def _handle_signal(self, signum, _frame) -> None:
+        logger.info("Received signal %s, shutting down quote consumer", signum)
+        self._stop_event.set()
+
+    def _commit_offset(self, msg) -> None:
+        try:
+            self._consumer.commit(message=msg, asynchronous=False)
+        except Exception as err:  # pragma: no cover - logging path
+            logger.error("Failed to commit offset: %s", err)
+
+    def _close(self) -> None:
+        try:
+            remaining = self._normalized_trade.flush(timeout=10)
+            if remaining:
+                logger.warning("Quote producer flush left %s messages", remaining)
+        except Exception as err:  # pragma: no cover - logging path
+            logger.error("Error flushing producer: %s", err)
+        try:
+            self._consumer.close()
+        except Exception as err:  # pragma: no cover - logging path
+            logger.error("Error closing consumer: %s", err)
+        try:
+            self._cache.close()
+        except Exception as err:  # pragma: no cover - logging path
+            logger.error("Error closing Redis cache: %s", err)
+
     def run(self, topics: list[str]):
         if not topics:
             raise ValueError("At least one topic is required to receive stream data")
         consumer = self._consume(topics)
 
-        while True:
-            msg = consumer.poll(1)
-            if msg is None or msg.error():
-                continue
-            if msg.topic() == "alpaca_quotes_V2":
-                data_quote = msg.value()
-                self._set_last_quote(data_quote)
+        signal.signal(signal.SIGINT, self._handle_signal)
+        signal.signal(signal.SIGTERM, self._handle_signal)
+
+        backoff_seconds = 1
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    msg = consumer.poll(1)
+                except Exception as err:
+                    logger.exception("Error polling Kafka for quotes: %s", err)
+                    time.sleep(backoff_seconds)
+                    backoff_seconds = min(backoff_seconds * 2, 30)
+                    continue
+
+                backoff_seconds = 1
+
+                if msg is None:
+                    continue
+                if msg.error():
+                    logger.warning("Kafka quote consumer error: %s", msg.error())
+                    continue
+                if msg.topic() == "alpaca_quotes_V2":
+                    data_quote = msg.value()
+                    self._set_last_quote(data_quote)
+                    self._commit_offset(msg)
+        finally:
+            self._close()
 
 
 def run(topics: list[str]) -> None:

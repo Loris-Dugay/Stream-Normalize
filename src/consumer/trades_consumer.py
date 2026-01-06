@@ -21,11 +21,13 @@ from confluent_kafka.schema_registry.avro import AvroDeserializer
 from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
 from src.tools.config_parser import load_config
 from src.tools.db_connector import connect, get_connection
+from src.tools.loggin_utils import configure_logging
+from src.tools.metrics import PeriodicMetricsLogger
+
+configure_logging()
 
 logger = logging.getLogger(__name__)
 
-if not logger.handlers:
-    logging.basicConfig(level=logging.INFO)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/trades.avsc"
@@ -151,73 +153,6 @@ class TradeBatchWriter:
         )
 
 
-# def _connect_db():
-#     config_db = load_config(PROJECT_ROOT / "src/tools/database.ini")
-#     return connect(config_db)
-
-
-# def _insert_quotes_used(quote_used):
-#     conn = _connect_db()
-#     cur = conn.cursor()
-
-#     id = quote_used["id"]
-#     time = _totimestampz(quote_used["timestamp"])
-#     symbol = quote_used["symbol"]
-#     bid_price = quote_used["bid_price"]
-#     ask_price = quote_used["ask_price"]
-#     bid_size = quote_used["bid_size"]
-#     ask_size = quote_used["ask_size"]
-
-#     cur.execute(
-#         """
-#         INSERT INTO quotes_used (id, time, symbol, bid_price, ask_price, bid_size, ask_size)
-#         VALUES (%s, %s, %s, %s, %s, %s, %s)
-#         """,
-#         (id, time, symbol, bid_price, ask_price, bid_size, ask_size),
-#     )
-#     conn.commit()
-
-
-# def _insert_trades_normalized(trade_normalized):
-#     conn = _connect_db()
-#     cur = conn.cursor()
-
-#     id = trade_normalized["id"]
-#     time = _totimestampz(trade_normalized["timestamp"])
-#     symbol = trade_normalized["symbol"]
-#     price = trade_normalized["price"]
-#     size = trade_normalized["size"]
-#     mid_price = trade_normalized["mid_price"]
-#     spread_bps = trade_normalized["spread_bps"]
-#     imbalance = trade_normalized["imbalance"]
-#     microprice = trade_normalized["microprice"]
-#     trade_over_microprice = trade_normalized["trade_over_microprice"]
-#     is_stale = trade_normalized["is_stale"]
-
-#     cur.execute(
-#         """
-#         INSERT INTO trades_normalized (id, time, symbol, price, size, mid_price, spread_bps,
-#         imbalance, microprice, trade_over_microprice, is_stale)
-#         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-#         """,
-#         (
-#             id,
-#             time,
-#             symbol,
-#             price,
-#             size,
-#             mid_price,
-#             spread_bps,
-#             imbalance,
-#             microprice,
-#             trade_over_microprice,
-#             is_stale,
-#         ),
-#     )
-
-#     conn.commit()
-
-
 def build_kafka_consumer(
     config: ConsumerConfig, schema_path: Path
 ) -> DeserializingConsumer:
@@ -254,6 +189,7 @@ class AlpacaKafkaConsumer:
         self._pool = connect(self._db_config)
         self._db_writer = TradeBatchWriter(batch_size=50)
         self._stop_event = Event()
+        self._metrics = PeriodicMetricsLogger("trades_consumer", logger, interval_s=15)
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -266,10 +202,24 @@ class AlpacaKafkaConsumer:
         Print error message or log info.
         """
         if err:
-            logger.error("Kafka delivery failed: %s", err)
+            logger.error(
+                "Kafka delivery failed",
+                extra={
+                    "topic": msg.topic() if msg else None,
+                    "partition": msg.partition() if msg else None,
+                    "offset": msg.offset() if msg else None,
+                    "error": str(err),
+                },
+            )
             return
         logger.debug(
-            "Delivered %s [%s] @ %s", msg.topic(), msg.partition(), msg.offset()
+            "Delivered message",
+            extra={
+                "topic": msg.topic(),
+                "partition": msg.partition(),
+                "offset": msg.offset(),
+                "key": msg.key(),
+            },
         )
 
     def _get_last_quote(self, symbol: str):
@@ -296,10 +246,11 @@ class AlpacaKafkaConsumer:
                 symbol,
                 ", ".join(sorted(missing_fields)),
             )
+            self._metrics.increment("quote_cache_miss")
             return None
 
         try:
-            return {
+            result = {
                 "type": raw_quote["type"],
                 "symbol": raw_quote["symbol"],
                 "bid_price": float(raw_quote["bid_price"]),
@@ -312,12 +263,15 @@ class AlpacaKafkaConsumer:
                 "ask_exchange": raw_quote["ask_exchange"],
                 "tape": raw_quote["tape"],
             }
+            self._metrics.increment("quote_cache_hit")
+            return result
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             logger.warning(
                 "Skipping trade for %s: invalid quote cache values (%s)",
                 symbol,
                 exc,
             )
+            self._metrics.increment("quote_cache_miss")
             return None
 
     def _is_stale(self, symbol: str, quote_ts: float, trade_ts: float) -> bool:
@@ -368,7 +322,16 @@ class AlpacaKafkaConsumer:
         try:
             self._consumer.commit(message=msg, asynchronous=False)
         except Exception as err:  # pragma: no cover - logging path
-            logger.error("Failed to commit offset: %s", err)
+            logger.error(
+                "Failed to commit offset",
+                extra={
+                    "topic": msg.topic() if msg else None,
+                    "partition": msg.partition() if msg else None,
+                    "offset": msg.offset() if msg else None,
+                    "error": str(err),
+                },
+            )
+            self._metrics.increment("commit_errors")
 
     def _centralize_compute(self, trade, last_quote, partition, offset):
         symbol = trade["symbol"]
@@ -438,6 +401,7 @@ class AlpacaKafkaConsumer:
                     msg = consumer.poll(1)
                 except Exception as err:
                     logger.exception("Error polling Kafka for trades: %s", err)
+                    self._metrics.increment("poll_errors")
                     time.sleep(backoff_seconds)
                     backoff_seconds = min(backoff_seconds * 2, 30)
                     continue
@@ -447,15 +411,43 @@ class AlpacaKafkaConsumer:
                 if msg is None:
                     continue
                 if msg.error():
-                    logger.warning("Kafka trade consumer error: %s", msg.error())
+                    logger.warning(
+                        "Kafka trade consumer error",
+                        extra={
+                            "topic": msg.topic(),
+                            "partition": msg.partition(),
+                            "offset": msg.offset(),
+                            "error": str(msg.error()),
+                        },
+                    )
+                    self._metrics.increment("consumer_errors")
                     continue
                 if msg.topic() == "alpaca_trades":
                     partition = msg.partition()
                     offset = msg.offset()
                     data_trade = msg.value()
+                    timestamp_ms = msg.timestamp()[1] if msg.timestamp() else None
+                    lag_ms = (
+                        int(time.time() * 1000) - timestamp_ms
+                        if timestamp_ms is not None
+                        else None
+                    )
+                    self._metrics.increment("trades_consumed")
+                    if lag_ms is not None:
+                        self._metrics.observe("consumer_lag_ms", lag_ms)
                     key = f"last:{data_trade['symbol']}"
                     exists = self._cache.exists(key)
                     if not exists:
+                        self._metrics.increment("quote_cache_miss")
+                        logger.warning(
+                            "No cached quote for trade",
+                            extra={
+                                "symbol": data_trade["symbol"],
+                                "topic": msg.topic(),
+                                "partition": partition,
+                                "offset": offset,
+                            },
+                        )
                         self._commit_offset(msg)
                         continue
                     last_quote = self._get_last_quote(data_trade["symbol"])
@@ -479,10 +471,22 @@ class AlpacaKafkaConsumer:
                             "Failed to enqueue db writes for symbols %s",
                             data_trade["symbol"],
                         )
-                    print(
-                        f"Trade reçu : {trade_normalized['symbol']} | {trade_normalized['price']} | {trade_normalized['size']} | {trade_normalized['timestamp']} | {trade_normalized['is_stale']}"
+                    # print(
+                    #     f"Trade reçu : {trade_normalized['symbol']} | {trade_normalized['price']} | {trade_normalized['size']} | {trade_normalized['timestamp']} | {trade_normalized['is_stale']}"
+                    # )
+                    logger.info(
+                        "Processed trade",
+                        extra={
+                            "symbol": trade_normalized["symbol"],
+                            "topic": msg.topic(),
+                            "partition": partition,
+                            "offset": offset,
+                            "lag_ms": lag_ms,
+                            "is_stale": trade_normalized["is_stale"],
+                        },
                     )
                     self._commit_offset(msg)
+                    self._metrics.report_if_needed()
         finally:
             try:
                 self._db_writer.flush(force=True)
@@ -502,6 +506,7 @@ class AlpacaKafkaConsumer:
                 self._cache.close()
             except Exception as err:  # pragma: no cover - logging path
                 logger.error("Error closing Redis cache: %s", err)
+                self._metrics.flush()
 
 
 def run(topics: list[str]) -> None:

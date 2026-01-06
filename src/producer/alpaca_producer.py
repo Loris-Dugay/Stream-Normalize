@@ -17,10 +17,16 @@ from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import StringSerializer
 from dotenv import dotenv_values
 
+from src.tools.loggin_utils import configure_logging
+from src.tools.metrics import PeriodicMetricsLogger
+
+configure_logging()
 logger = logging.getLogger(__name__)
 
-if not logger.handlers:
-    logging.basicConfig(level=logging.INFO)
+# logger = logging.getLogger(__name__)
+
+# if not logger.handlers:
+#     logging.basicConfig(level=logging.INFO)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -69,6 +75,7 @@ class MetricsTracker:
         self._log.debug(
             "metrics.produce_latency",
             extra={
+                "metric": "produce_latency",
                 "producer": producer_key,
                 "latency_ms": round(latency_ms, 3),
                 "avg_ms": round(stats["total_ms"] / stats["count"], 3),
@@ -81,6 +88,7 @@ class MetricsTracker:
         self._log.info(
             "metrics.batch_flush",
             extra={
+                "metric": "batch_flush",
                 "producer": producer_key,
                 "symbol": symbol,
                 "batch_size": size,
@@ -93,6 +101,7 @@ class MetricsTracker:
         self._log.warning(
             "metrics.error",
             extra={
+                "metric": "error",
                 "error_type": error_type,
                 "count": self._error_counts[error_type],
                 **details,
@@ -234,6 +243,9 @@ class AlpacaKafkaProducer:
         self._type = type
         now = time()
         self._metrics = MetricsTracker(logger)
+        self._metrics_logger = PeriodicMetricsLogger(
+            "alpaca_producer", logger, interval_s=15
+        )
         self._dead_letter_producer = (
             self._build_dead_letter_producer() if config.enable_dead_letter else None
         )
@@ -307,28 +319,41 @@ class AlpacaKafkaProducer:
                     topic=topic, key=key, value=value, on_delivery=self._ack
                 )
                 producer_entry["count"] += 1
+                self._metrics_logger.increment("produced_messages")
 
                 if producer_entry["count"] % self._config.poll_interval == 0:
                     producer.poll(0)
 
                 elapsed_ms = (time() - start_time) * 1000
                 self._metrics.record_latency(producer_key, elapsed_ms)
+                self._metrics_logger.observe("produce_latency_ms", elapsed_ms)
+                self._metrics_logger.report_if_needed()
                 return
             except BufferError:
                 self._metrics.record_error(
                     "buffer_error", producer=producer_entry["name"], attempt=attempts
                 )
+                self._metrics_logger.increment("buffer_errors")
                 logger.warning(
-                    "Producer buffer full for %s messages (attempt %s/%s), flushing...",
-                    producer_entry["name"],
-                    attempts,
-                    self._config.max_buffer_retries,
+                    "Producer buffer full, flushing",
+                    extra={
+                        "producer": producer_entry["name"],
+                        "attempt": attempts,
+                        "max_retries": self._config.max_buffer_retries,
+                        "topic": topic,
+                        "key": key,
+                    },
                 )
                 producer.poll(1)
                 if attempts >= self._config.max_buffer_retries:
+                    self._metrics_logger.increment("buffer_retries_exhausted")
                     logger.error(
-                        "Max buffer retries reached for %s, sending to dead letter if enabled",
-                        producer_entry["name"],
+                        "Max buffer retries reached, sending to dead letter if enabled",
+                        extra={
+                            "producer": producer_entry["name"],
+                            "topic": topic,
+                            "key": key,
+                        },
                     )
                     self._handle_dead_letter(topic, key, value, "BufferError")
                     return
@@ -339,11 +364,16 @@ class AlpacaKafkaProducer:
                     attempt=attempts,
                     exc_type=type(exc).__name__,
                 )
+                self._metrics_logger.increment("produce_errors")
                 logger.exception(
-                    "Error producing %s message (attempt %s): %s",
-                    producer_entry["name"],
-                    attempts,
-                    exc,
+                    "Error producing message",
+                    extra={
+                        "producer": producer_entry["name"],
+                        "attempt": attempts,
+                        "topic": topic,
+                        "key": key,
+                        "error": str(exc),
+                    },
                 )
                 self._handle_dead_letter(topic, key, value, str(exc))
                 return
@@ -366,6 +396,7 @@ class AlpacaKafkaProducer:
             batch_payload,
         )
         self._metrics.record_batch(producer_key, len(batch_payload["events"]), symbol)
+        self._metrics_logger.increment("flushed_batches")
         buffer["records"].clear()
         buffer["last_flush"] = time()
 
@@ -390,10 +421,24 @@ class AlpacaKafkaProducer:
         Print error message or log info.
         """
         if err:
-            logger.error("Kafka delivery failed: %s", err)
+            logger.error(
+                "Kafka delivery failed",
+                extra={
+                    "topic": msg.topic() if msg else None,
+                    "partition": msg.partition() if msg else None,
+                    "offset": msg.offset() if msg else None,
+                    "error": str(err),
+                },
+            )
             return
-        logger.debug(
-            "Delivered %s [%s] @ %s", msg.topic(), msg.partition(), msg.offset()
+        logger.error(
+            "Delivered message",
+            extra={
+                "topic": msg.topic(),
+                "partition": msg.partition(),
+                "offset": msg.offset(),
+                "key": msg.key(),
+            },
         )
 
     async def on_quote(self, quote: dict[str, Any]) -> None:
@@ -512,6 +557,7 @@ class AlpacaKafkaProducer:
                         "dead_letter producer: %s messages could not be delivered",
                         remaining_dead_letters,
                     )
+            self._metrics_logger.flush()
             logger.info("Producers closed")
 
 

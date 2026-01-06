@@ -14,11 +14,14 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
 from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
+from src.tools.loggin_utils import configure_logging
+from src.tools.metrics import PeriodicMetricsLogger
 
+configure_logging()
 logger = logging.getLogger(__name__)
 
-if not logger.handlers:
-    logging.basicConfig(level=logging.INFO)
+# if not logger.handlers:
+#     logging.basicConfig(level=logging.INFO)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/quotes.avsc"
@@ -86,6 +89,7 @@ class KafkaQuoteConsumer:
         )
         self._cache = build_redis(config)
         self._stop_event = Event()
+        self._metrics = PeriodicMetricsLogger("quotes_consumer", logger, interval_s=15)
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -109,6 +113,11 @@ class KafkaQuoteConsumer:
         normalize = self._normalize_for_cache(last_quote)
         self._cache.hset(f"last:{symbol}", mapping=normalize)
         self._cache.expire(f"last:{symbol}", 3600)
+        self._metrics.increment("cache_writes")
+        logger.info(
+            "Cached last quote",
+            extra={"symbol": symbol, "topic": "alpaca_quotes_V2"},
+        )
 
     @staticmethod
     def _ack(err, msg) -> None:
@@ -130,7 +139,16 @@ class KafkaQuoteConsumer:
         try:
             self._consumer.commit(message=msg, asynchronous=False)
         except Exception as err:  # pragma: no cover - logging path
-            logger.error("Failed to commit offset: %s", err)
+            logger.error(
+                "Failed to commit offset",
+                extra={
+                    "topic": msg.topic() if msg else None,
+                    "partition": msg.partition() if msg else None,
+                    "offset": msg.offset() if msg else None,
+                    "error": str(err),
+                },
+            )
+            self._metrics.increment("commit_errors")
 
     def _close(self) -> None:
         try:
@@ -164,6 +182,7 @@ class KafkaQuoteConsumer:
                     msg = consumer.poll(1)
                 except Exception as err:
                     logger.exception("Error polling Kafka for quotes: %s", err)
+                    self._metrics.increment("poll_errors")
                     time.sleep(backoff_seconds)
                     backoff_seconds = min(backoff_seconds * 2, 30)
                     continue
@@ -173,13 +192,43 @@ class KafkaQuoteConsumer:
                 if msg is None:
                     continue
                 if msg.error():
-                    logger.warning("Kafka quote consumer error: %s", msg.error())
+                    logger.warning(
+                        "Kafka quote consumer error",
+                        extra={
+                            "topic": msg.topic(),
+                            "partition": msg.partition(),
+                            "offset": msg.offset(),
+                            "error": str(msg.error()),
+                        },
+                    )
+                    self._metrics.increment("consumer_errors")
                     continue
                 if msg.topic() == "alpaca_quotes_V2":
                     data_quote = msg.value()
+                    timestamp_ms = msg.timestamp()[1] if msg.timestamp() else None
+                    lag_ms = (
+                        int(time.time() * 1000) - timestamp_ms
+                        if timestamp_ms is not None
+                        else None
+                    )
+                    self._metrics.increment("quotes_consumed")
+                    if lag_ms is not None:
+                        self._metrics.observe("consumer_lag_ms", lag_ms)
                     self._set_last_quote(data_quote)
+                    logger.info(
+                        "Processed quote batch",
+                        extra={
+                            "topic": msg.topic(),
+                            "partition": msg.partition(),
+                            "offset": msg.offset(),
+                            "lag_ms": lag_ms,
+                            "symbol_count": len(data_quote.get("events", [])),
+                        },
+                    )
                     self._commit_offset(msg)
+                    self._metrics.report_if_needed()
         finally:
+            self._metrics.flush()
             self._close()
 
 

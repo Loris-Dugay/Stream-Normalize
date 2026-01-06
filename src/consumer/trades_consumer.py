@@ -54,6 +54,7 @@ class ConsumerConfig:
     redis_port: int = 6379
     group_id: str = "alpaca_market_V2"
     auto_offset_reset: str = "earliest"
+    staleness_threshold_ms: int = 5000
 
 
 def build_redis(config: ConsumerConfig):
@@ -274,23 +275,63 @@ class AlpacaKafkaConsumer:
     def _get_last_quote(self, symbol: str):
         raw_quote = self._cache.hgetall(f"last:{symbol}")
 
-        return {
-            "type": raw_quote["type"],
-            "symbol": raw_quote["symbol"],
-            "bid_price": float(raw_quote["bid_price"]),
-            "ask_price": float(raw_quote["ask_price"]),
-            "bid_size": float(raw_quote["bid_size"]),
-            "ask_size": float(raw_quote["ask_size"]),
-            "timestamp": int(raw_quote["timestamp"]),
-            "conditions": json.loads(raw_quote["conditions"]),
-            "bid_exchange": raw_quote["bid_exchange"],
-            "ask_exchange": raw_quote["ask_exchange"],
-            "tape": raw_quote["tape"],
+        required_fields = {
+            "type",
+            "symbol",
+            "bid_price",
+            "ask_price",
+            "bid_size",
+            "ask_size",
+            "timestamp",
+            "conditions",
+            "bid_exchange",
+            "ask_exchange",
+            "tape",
         }
 
-    def _is_stale(self, quote_ts: float, trade_ts: float) -> bool:
-        duration_seconds = 5000 / 1000
-        return trade_ts - quote_ts > duration_seconds
+        missing_fields = required_fields.difference(raw_quote)
+        if missing_fields:
+            logger.warning(
+                "Skipping trade for %s: quote cache missing fields: %s",
+                symbol,
+                ", ".join(sorted(missing_fields)),
+            )
+            return None
+
+        try:
+            return {
+                "type": raw_quote["type"],
+                "symbol": raw_quote["symbol"],
+                "bid_price": float(raw_quote["bid_price"]),
+                "ask_price": float(raw_quote["ask_price"]),
+                "bid_size": float(raw_quote["bid_size"]),
+                "ask_size": float(raw_quote["ask_size"]),
+                "timestamp": int(raw_quote["timestamp"]),
+                "conditions": json.loads(raw_quote["conditions"]),
+                "bid_exchange": raw_quote["bid_exchange"],
+                "ask_exchange": raw_quote["ask_exchange"],
+                "tape": raw_quote["tape"],
+            }
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "Skipping trade for %s: invalid quote cache values (%s)",
+                symbol,
+                exc,
+            )
+            return None
+
+    def _is_stale(self, symbol: str, quote_ts: float, trade_ts: float) -> bool:
+        threshold_seconds = self._config.staleness_threshold_ms / 1000
+        quote_age = trade_ts - quote_ts
+        is_stale = quote_age > threshold_seconds
+        if is_stale:
+            logger.info(
+                "Quote for %s considered stale (age: %.3fs, threshold: %.3fs)",
+                symbol,
+                quote_age,
+                threshold_seconds,
+            )
+        return is_stale
 
     def _compute_mid_price(self, bid_price: float, ask_price: float) -> float:
         return (bid_price + ask_price) / 2
@@ -337,7 +378,7 @@ class AlpacaKafkaConsumer:
 
         id = self._create_id(partition, offset)
 
-        is_stale = self._is_stale(last_quote["timestamp"], ts)
+        is_stale = self._is_stale(symbol, last_quote["timestamp"], ts)
 
         mid_price = self._compute_mid_price(
             last_quote["bid_price"], last_quote["ask_price"]
@@ -418,6 +459,9 @@ class AlpacaKafkaConsumer:
                         self._commit_offset(msg)
                         continue
                     last_quote = self._get_last_quote(data_trade["symbol"])
+                    if last_quote is None:
+                        self._commit_offset(msg)
+                        continue
                     trade_normalized, quote_used = self._centralize_compute(
                         data_trade, last_quote, partition, offset
                     )

@@ -15,18 +15,19 @@ from confluent_kafka import SerializingProducer
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import StringSerializer
-from dotenv import dotenv_values
 
+# from dotenv import dotenv_values
+from src.tools.config_utils import (
+    load_env,
+    parse_bool,
+    parse_int,
+    redact_config,
+)
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
 
 configure_logging()
 logger = logging.getLogger(__name__)
-
-# logger = logging.getLogger(__name__)
-
-# if not logger.handlers:
-#     logging.basicConfig(level=logging.INFO)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -173,16 +174,68 @@ class ProducerConfig:
     enable_dead_letter: bool = False
     dead_letter_topic: str = "alpaca_dead_letter"
     dead_letter_use_json: bool = True
-    schema_registry_client: SchemaRegistryClient = SchemaRegistryClient(
-        {"url": schema_registry_url}
-    )
+    # schema_registry_client: SchemaRegistryClient = SchemaRegistryClient(
+    #     {"url": schema_registry_url}
+    # )
+    schema_registry_client: SchemaRegistryClient | None = None
+
+    def __post_init__(self) -> None:
+        if self.schema_registry_client is None:
+            object.__setattr__(
+                self,
+                "schema_registry_client",
+                SchemaRegistryClient({"url": self.schema_registry_url}),
+            )
+
+    def validate(self) -> None:
+        errors = []
+        if self.batch_size <= 0:
+            errors.append("batch_size must be > 0")
+        if self.min_records_per_batch <= 0:
+            errors.append("min_records_per_batch must be > 0")
+        if self.max_records_per_batch <= 0:
+            errors.append("max_records_per_batch must be > 0")
+        if self.min_records_per_batch > self.max_records_per_batch:
+            errors.append("min_records_per_batch must be <= max_records_per_batch")
+        if self.max_delay_ms < 0:
+            errors.append("max_delay_ms must be >= 0")
+        if self.linger_ms < 0:
+            errors.append("linger_ms must be >= 0")
+        if self.poll_interval <= 0:
+            errors.append("poll_interval must be > 0")
+        if self.max_buffer_retries < 0:
+            errors.append("max_buffer_retries must be >= 0")
+        if errors:
+            raise ValueError("Invalid ProducerConfig: " + "; ".join(errors))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bootstrap_servers": self.bootstrap_servers,
+            "schema_registry_url": self.schema_registry_url,
+            "compression": self.compression,
+            "quotes_topic": self.quotes_topic,
+            "trades_topic": self.trades_topic,
+            "normalized_trade": self.normalized_trade,
+            "batch_size": self.batch_size,
+            "min_records_per_batch": self.min_records_per_batch,
+            "max_records_per_batch": self.max_records_per_batch,
+            "max_delay_ms": self.max_delay_ms,
+            "linger_ms": self.linger_ms,
+            "poll_interval": self.poll_interval,
+            "data_feed": str(self.data_feed),
+            "max_buffer_retries": self.max_buffer_retries,
+            "enable_dead_letter": self.enable_dead_letter,
+            "dead_letter_topic": self.dead_letter_topic,
+            "dead_letter_use_json": self.dead_letter_use_json,
+        }
 
     @classmethod
     def from_env(cls, env_path: Path = ENV_FILE, **overrides):
-        env_config = dotenv_values(env_path)
-        if not env_config:
-            raise FileNotFoundError(f"No environment file found at {env_path}")
+        # env_config = dotenv_values(env_path)
+        # if not env_config:
+        #     raise FileNotFoundError(f"No environment file found at {env_path}")
 
+        env_config = load_env(env_path)
         missing = [key for key in REQUIRED_ENV_KEYS if not env_config.get(key)]
         if missing:
             raise ValueError(
@@ -192,9 +245,56 @@ class ProducerConfig:
         base_kwargs = {
             "api_key": env_config["API_KEY_MARKET"],
             "api_secret": env_config["API_SECRET_ALPACA_MARKET"],
+            "bootstrap_servers": env_config.get(
+                "KAFKA_BOOTSTRAP_SERVERS", cls.bootstrap_servers
+            ),
+            "schema_registry_url": env_config.get(
+                "SCHEMA_REGISTRY_URL", cls.schema_registry_url
+            ),
+            "compression": env_config.get("KAFKA_COMPRESSION", cls.compression),
+            "quotes_topic": env_config.get("QUOTES_TOPIC", cls.quotes_topic),
+            "trades_topic": env_config.get("TRADES_TOPIC", cls.trades_topic),
+            "normalized_trade": env_config.get(
+                "NORMALIZED_TRADE_TOPIC", cls.normalized_trade
+            ),
+            "batch_size": parse_int(env_config, "PRODUCER_BATCH_SIZE", cls.batch_size),
+            "min_records_per_batch": parse_int(
+                env_config, "PRODUCER_MIN_RECORDS_PER_BATCH", cls.min_records_per_batch
+            ),
+            "max_records_per_batch": parse_int(
+                env_config, "PRODUCER_MAX_RECORDS_PER_BATCH", cls.max_records_per_batch
+            ),
+            "max_delay_ms": parse_int(
+                env_config, "PRODUCER_MAX_DELAY_MS", cls.max_delay_ms
+            ),
+            "linger_ms": parse_int(env_config, "PRODUCER_LINGER_MS", cls.linger_ms),
+            "poll_interval": parse_int(
+                env_config, "PRODUCER_POLL_INTERVAL", cls.poll_interval
+            ),
+            "max_buffer_retries": parse_int(
+                env_config, "PRODUCER_MAX_BUFFER_RETRIES", cls.max_buffer_retries
+            ),
+            "enable_dead_letter": parse_bool(
+                env_config, "PRODUCER_ENABLE_DEAD_LETTER", cls.enable_dead_letter
+            ),
+            "dead_letter_topic": env_config.get(
+                "PRODUCER_DEAD_LETTER_TOPIC", cls.dead_letter_topic
+            ),
+            "dead_letter_use_json": parse_bool(
+                env_config,
+                "PRODUCER_DEAD_LETTER_USE_JSON",
+                cls.dead_letter_use_json,
+            ),
         }
         base_kwargs.update(overrides)
         return cls(**base_kwargs)
+
+    def log_effective(self, log: logging.Logger) -> None:
+        redacted = redact_config(
+            self.to_dict(),
+            secrets={"api_key", "api_secret"},
+        )
+        log.info("Effective producer config", extra={"config": redacted})
 
 
 def build_kafka_producer(
@@ -564,6 +664,8 @@ class AlpacaKafkaProducer:
 def run(symbols: list[str], type: str) -> None:
     # gere les différents type style OptionsFeed et CryptoFeed
     config = ProducerConfig.from_env()
+    config.validate()
+    config.log_effective(logger)
     if type == "stock":
         producer = AlpacaKafkaProducer(config, type)
         producer.run(symbols)

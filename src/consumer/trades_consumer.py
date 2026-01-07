@@ -18,8 +18,9 @@ from confluent_kafka import DeserializingConsumer
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
-from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
+from src.producer.alpaca_producer import ENV_FILE, ProducerConfig, build_kafka_producer
 from src.tools.config_parser import load_config
+from src.tools.config_utils import load_env, parse_float, parse_int
 from src.tools.db_connector import connect, get_connection
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/trades.avsc"
 NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
 REDIS_PASSWORD = "testpassword"
@@ -57,6 +59,71 @@ class ConsumerConfig:
     group_id: str = "alpaca_market_V2"
     auto_offset_reset: str = "earliest"
     staleness_threshold_ms: int = 5000
+    poll_timeout_s: int = 1
+    db_batch_size: int = 50
+    db_flush_interval_s: float = 1.0
+
+    def validate(self) -> None:
+        errors = []
+        if self.staleness_threshold_ms <= 0:
+            errors.append("staleness_threshold_ms must be >= 0")
+        if self.poll_timeout_s <= 0:
+            errors.append("poll_timeout_s must be > 0")
+        if self.db_batch_size <= 0:
+            errors.append("db_batch_size must be > 0")
+        if self.db_flush_interval_s <= 0:
+            errors.append("db_flush_interval_s must be > 0")
+        if errors:
+            raise ValueError("Invalid ConsumerConfig: " + "; ".join(errors))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bootstrap_servers": self.bootstrap_servers,
+            "schema_registry_url": self.schema_registry_url,
+            "redis_host": self.redis_host,
+            "redis_port": self.redis_port,
+            "group_id": self.group_id,
+            "auto_offset_reset": self.auto_offset_reset,
+            "staleness_threshold_ms": self.staleness_threshold_ms,
+            "poll_timeout_s": self.poll_timeout_s,
+            "db_batch_size": self.db_batch_size,
+            "db_flush_interval_s": self.db_flush_interval_s,
+        }
+
+    def log_effective(self, log: logging.Logger) -> None:
+        log.info("Effective trade consumer config", extra={"config": self.to_dict()})
+
+    @classmethod
+    def from_env(cls, env_path: Path = ENV_FILE, **overrides):
+        env_config = load_env(env_path)
+        base_kwargs = {
+            "bootstrap_servers": env_config.get(
+                "KAFKA_BOOTSTRAP_SERVERS", cls.bootstrap_servers
+            ),
+            "schema_registry_url": env_config.get(
+                "SCHEMA_REGISTRY_URL", cls.schema_registry_url
+            ),
+            "redis_host": env_config.get("REDIS_HOST", cls.redis_host),
+            "redis_port": parse_int(env_config, "REDIS_PORT", cls.redis_port),
+            "group_id": env_config.get("TRADES_CONSUMER_GROUP_ID", cls.group_id),
+            "auto_offset_reset": env_config.get(
+                "TRADES_CONSUMER_OFFSET_RESET", cls.auto_offset_reset
+            ),
+            "staleness_threshold_ms": parse_int(
+                env_config, "TRADES_STALENESS_THRESHOLD_MS", cls.staleness_threshold_ms
+            ),
+            "poll_timeout_s": parse_int(
+                env_config, "TRADES_POLL_TIMEOUT_S", cls.poll_timeout_s
+            ),
+            "db_batch_size": parse_int(
+                env_config, "TRADES_DB_BATCH_SIZE", cls.db_batch_size
+            ),
+            "db_flush_interval_s": parse_float(
+                env_config, "TRADES_DB_FLUSH_INTERVAL_S", cls.db_flush_interval_s
+            ),
+        }
+        base_kwargs.update(overrides)
+        return cls(**base_kwargs)
 
 
 def build_redis(config: ConsumerConfig):
@@ -187,7 +254,10 @@ class AlpacaKafkaConsumer:
         self._cache = build_redis(config)
         self._db_config = load_config(PROJECT_ROOT / "src/tools/database.ini")
         self._pool = connect(self._db_config)
-        self._db_writer = TradeBatchWriter(batch_size=50)
+        self._db_writer = TradeBatchWriter(
+            batch_size=config.db_batch_size,
+            flush_interval_s=config.db_flush_interval_s,
+        )
         self._stop_event = Event()
         self._metrics = PeriodicMetricsLogger("trades_consumer", logger, interval_s=15)
 
@@ -398,7 +468,7 @@ class AlpacaKafkaConsumer:
         try:
             while not self._stop_event.is_set():
                 try:
-                    msg = consumer.poll(1)
+                    msg = consumer.poll(self._config.poll_timeout_s)
                 except Exception as err:
                     logger.exception("Error polling Kafka for trades: %s", err)
                     self._metrics.increment("poll_errors")
@@ -510,7 +580,9 @@ class AlpacaKafkaConsumer:
 
 
 def run(topics: list[str]) -> None:
-    config = ConsumerConfig()
+    config = ConsumerConfig.from_env()
+    config.validate()
+    config.log_effective(logger)
     consumer = AlpacaKafkaConsumer(config)
     consumer.run(topics)
 

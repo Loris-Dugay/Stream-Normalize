@@ -14,16 +14,15 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
 from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
+from src.tools.config_utils import load_env, parse_float, parse_int
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
-# if not logger.handlers:
-#     logging.basicConfig(level=logging.INFO)
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/quotes.avsc"
 NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
 REDIS_PASSWORD = "testpassword"
@@ -45,6 +44,58 @@ class QuoteConsumerConfig:
     redis_port: int = 6379
     group_id: str = "alpaca_market"
     auto_offset_reset: str = "earliest"
+    redis_ttl_seconds: int = 3600
+    poll_timeout_s: int = 1
+
+    def validate(self) -> None:
+        errors = []
+        if self.redis_ttl_seconds <= 0:
+            errors.append("redis_ttl_seconds must be > 0")
+        if self.poll_timeout_s <= 0:
+            errors.append("poll_timeout_s must be > 0")
+        if errors:
+            raise ValueError("Invalid QuoteConsumerConfig: " + "; ".join(errors))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "bootstrap_servers": self.bootstrap_servers,
+            "schema_registry_url": self.schema_registry_url,
+            "redis_host": self.redis_host,
+            "redis_port": self.redis_port,
+            "group_id": self.group_id,
+            "auto_offset_reset": self.auto_offset_reset,
+            "redis_ttl_seconds": self.redis_ttl_seconds,
+            "poll_timeout_s": self.poll_timeout_s,
+        }
+
+    def log_effective(self, log: logging.Logger) -> None:
+        log.info("Effective quote consumer config", extra={"config": self.to_dict()})
+
+    @classmethod
+    def from_env(cls, env_path: Path = ENV_FILE, **overrides):
+        env_config = load_env(env_path)
+        base_kwargs = {
+            "bootstrap_servers": env_config.get(
+                "KAFKA_BOOTSTRAP_SERVERS", cls.bootstrap_servers
+            ),
+            "schema_registry_url": env_config.get(
+                "SCHEMA_REGISTRY_URL", cls.schema_registry_url
+            ),
+            "redis_host": env_config.get("REDIS_HOST", cls.redis_host),
+            "redis_port": parse_int(env_config, "REDIS_PORT", cls.redis_port),
+            "group_id": env_config.get("QUOTES_CONSUMER_GROUP_ID", cls.group_id),
+            "auto_offset_reset": env_config.get(
+                "QUOTES_CONSUMER_OFFSET_RESET", cls.auto_offset_reset
+            ),
+            "redis_ttl_seconds": parse_int(
+                env_config, "QUOTES_REDIS_TTL_SECONDS", cls.redis_ttl_seconds
+            ),
+            "poll_timeout_s": parse_int(
+                env_config, "QUOTES_POLL_TIMEOUT_S", cls.poll_timeout_s
+            ),
+        }
+        base_kwargs.update(overrides)
+        return cls(**base_kwargs)
 
 
 def build_redis(config: QuoteConsumerConfig):
@@ -112,7 +163,7 @@ class KafkaQuoteConsumer:
         symbol = last_quote["symbol"]
         normalize = self._normalize_for_cache(last_quote)
         self._cache.hset(f"last:{symbol}", mapping=normalize)
-        self._cache.expire(f"last:{symbol}", 3600)
+        self._cache.expire(f"last:{symbol}", self._config.redis_ttl_seconds)
         self._metrics.increment("cache_writes")
         logger.info(
             "Cached last quote",
@@ -179,7 +230,7 @@ class KafkaQuoteConsumer:
         try:
             while not self._stop_event.is_set():
                 try:
-                    msg = consumer.poll(1)
+                    msg = consumer.poll(self._config.poll_timeout_s)
                 except Exception as err:
                     logger.exception("Error polling Kafka for quotes: %s", err)
                     self._metrics.increment("poll_errors")
@@ -233,7 +284,9 @@ class KafkaQuoteConsumer:
 
 
 def run(topics: list[str]) -> None:
-    config = QuoteConsumerConfig()
+    config = QuoteConsumerConfig.from_env()
+    config.validate()
+    config.log_effective(logger)
     consumer = KafkaQuoteConsumer(config)
     consumer.run(topics)
 

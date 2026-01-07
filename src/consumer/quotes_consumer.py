@@ -7,7 +7,6 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-import avro.schema
 import redis
 from confluent_kafka import DeserializingConsumer
 from confluent_kafka.schema_registry import SchemaRegistryClient
@@ -17,6 +16,11 @@ from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
 from src.tools.config_utils import load_env, parse_float, parse_int
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
+from src.tools.schema_registry import (
+    ensure_schema_compatibility,
+    load_schema,
+    schema_subject_name,
+)
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -25,15 +29,31 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/quotes.avsc"
 NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
+SCHEMA_SUBJECT_QUOTES = "quotes_v1"
+SCHEMA_SUBJECT_NORMALIZED = "trades_normalized_v1"
 REDIS_PASSWORD = "testpassword"
 
 
-def _load_schema(schema_path: Path) -> str:
-    if not schema_path.exists():
-        raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-    schema_str = schema_path.read_text()
-    _ = avro.schema.parse(schema_str)
-    return schema_str
+# def _load_schema(schema_path: Path) -> str:
+#     if not schema_path.exists():
+#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
+#     schema_str = schema_path.read_text()
+#     _ = avro.schema.parse(schema_str)
+#     return schema_str
+
+
+def _register_schema_subject(
+    client: SchemaRegistryClient, subject_name: str, schema_path: Path
+) -> None:
+    schema_str = load_schema(schema_path)
+    full_name = schema_subject_name(schema_str)
+    if full_name != subject_name:
+        logger.warning(
+            "Schema subject mismatch (expected=%s actual=%s)",
+            subject_name,
+            full_name,
+        )
+    ensure_schema_compatibility(client, subject_name, schema_str)
 
 
 @dataclass(frozen=True)
@@ -43,6 +63,7 @@ class QuoteConsumerConfig:
     redis_host: str = "localhost"
     redis_port: int = 6379
     group_id: str = "alpaca_market"
+    quotes_topic: str = "quotes_v1"
     auto_offset_reset: str = "earliest"
     redis_ttl_seconds: int = 3600
     poll_timeout_s: int = 1
@@ -64,6 +85,7 @@ class QuoteConsumerConfig:
             "redis_port": self.redis_port,
             "group_id": self.group_id,
             "auto_offset_reset": self.auto_offset_reset,
+            "quotes_topic": self.quotes_topic,
             "redis_ttl_seconds": self.redis_ttl_seconds,
             "poll_timeout_s": self.poll_timeout_s,
         }
@@ -87,6 +109,7 @@ class QuoteConsumerConfig:
             "auto_offset_reset": env_config.get(
                 "QUOTES_CONSUMER_OFFSET_RESET", cls.auto_offset_reset
             ),
+            "quotes_topic": env_config.get("QUOTES_TOPIC", cls.quotes_topic),
             "redis_ttl_seconds": parse_int(
                 env_config, "QUOTES_REDIS_TTL_SECONDS", cls.redis_ttl_seconds
             ),
@@ -110,7 +133,7 @@ def build_redis(config: QuoteConsumerConfig):
 def build_kafka_consumer(
     config: QuoteConsumerConfig, schema_path: Path
 ) -> DeserializingConsumer:
-    schema_str = _load_schema(schema_path)
+    schema_str = load_schema(schema_path)
     schema_registry = SchemaRegistryClient({"url": config.schema_registry_url})
     deserializer = AvroDeserializer(
         schema_registry_client=schema_registry, schema_str=schema_str
@@ -134,6 +157,11 @@ class KafkaQuoteConsumer:
         normalized_schema: Path = NORMALIZED_SCHEMA,
     ):
         self._config = config
+        schema_registry = SchemaRegistryClient({"url": config.schema_registry_url})
+        _register_schema_subject(schema_registry, SCHEMA_SUBJECT_QUOTES, schema_path)
+        _register_schema_subject(
+            schema_registry, SCHEMA_SUBJECT_NORMALIZED, normalized_schema
+        )
         self._consumer = build_kafka_consumer(config, schema_path)
         self._normalized_trade = build_kafka_producer(
             ProducerConfig.from_env(), normalized_schema
@@ -167,7 +195,7 @@ class KafkaQuoteConsumer:
         self._metrics.increment("cache_writes")
         logger.info(
             "Cached last quote",
-            extra={"symbol": symbol, "topic": "alpaca_quotes_V2"},
+            extra={"symbol": symbol, "topic": self._config.quotes_topic},
         )
 
     @staticmethod
@@ -254,7 +282,7 @@ class KafkaQuoteConsumer:
                     )
                     self._metrics.increment("consumer_errors")
                     continue
-                if msg.topic() == "alpaca_quotes_V2":
+                if msg.topic() == self._config.quotes_topic:
                     data_quote = msg.value()
                     timestamp_ms = msg.timestamp()[1] if msg.timestamp() else None
                     lag_ms = (
@@ -292,4 +320,4 @@ def run(topics: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    run(["alpaca_quotes_V2"])
+    run([QuoteConsumerConfig.quotes_topic])

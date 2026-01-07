@@ -12,7 +12,6 @@ from time import perf_counter
 from typing import Any, List, Tuple
 from zoneinfo import ZoneInfo
 
-import avro.schema
 import redis
 from confluent_kafka import DeserializingConsumer
 from confluent_kafka.schema_registry import SchemaRegistryClient
@@ -24,6 +23,11 @@ from src.tools.config_utils import load_env, parse_float, parse_int
 from src.tools.db_connector import connect, get_connection
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
+from src.tools.schema_registry import (
+    ensure_schema_compatibility,
+    load_schema,
+    schema_subject_name,
+)
 
 configure_logging()
 
@@ -34,15 +38,31 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/trades.avsc"
 NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
+SCHEMA_SUBJECT_TRADES = "trades_v1"
+SCHEMA_SUBJECT_NORMALIZED = "trades_normalized_v1"
 REDIS_PASSWORD = "testpassword"
 
 
-def _load_schema(schema_path: Path) -> str:
-    if not schema_path.exists():
-        raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-    schema_str = schema_path.read_text()
-    _ = avro.schema.parse(schema_str)
-    return schema_str
+# def _load_schema(schema_path: Path) -> str:
+#     if not schema_path.exists():
+#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
+#     schema_str = schema_path.read_text()
+#     _ = avro.schema.parse(schema_str)
+#     return schema_str
+
+
+def _register_schema_subject(
+    client: SchemaRegistryClient, subject_name: str, schema_path: Path
+) -> None:
+    schema_str = load_schema(schema_path)
+    full_name = schema_subject_name(schema_str)
+    if full_name != subject_name:
+        logger.warning(
+            "Schema subject mismatch (expected=%s actual=%s)",
+            subject_name,
+            full_name,
+        )
+    ensure_schema_compatibility(client, subject_name, schema_str)
 
 
 def _totimestampz(date: int):
@@ -58,6 +78,8 @@ class ConsumerConfig:
     redis_port: int = 6379
     group_id: str = "alpaca_market_V2"
     auto_offset_reset: str = "earliest"
+    trades_topic: str = "trades_v1"
+    normalized_trade_topic: str = "trades_normalized_v1"
     staleness_threshold_ms: int = 5000
     poll_timeout_s: int = 1
     db_batch_size: int = 50
@@ -84,6 +106,8 @@ class ConsumerConfig:
             "redis_port": self.redis_port,
             "group_id": self.group_id,
             "auto_offset_reset": self.auto_offset_reset,
+            "trades_topic": self.trades_topic,
+            "normalized_trade_topic": self.normalized_trade_topic,
             "staleness_threshold_ms": self.staleness_threshold_ms,
             "poll_timeout_s": self.poll_timeout_s,
             "db_batch_size": self.db_batch_size,
@@ -108,6 +132,10 @@ class ConsumerConfig:
             "group_id": env_config.get("TRADES_CONSUMER_GROUP_ID", cls.group_id),
             "auto_offset_reset": env_config.get(
                 "TRADES_CONSUMER_OFFSET_RESET", cls.auto_offset_reset
+            ),
+            "trades_topic": env_config.get("TRADES_TOPIC", cls.trades_topic),
+            "normalized_trade_topic": env_config.get(
+                "NORMALIZED_TRADE_TOPIC", cls.normalized_trade_topic
             ),
             "staleness_threshold_ms": parse_int(
                 env_config, "TRADES_STALENESS_THRESHOLD_MS", cls.staleness_threshold_ms
@@ -223,7 +251,7 @@ class TradeBatchWriter:
 def build_kafka_consumer(
     config: ConsumerConfig, schema_path: Path
 ) -> DeserializingConsumer:
-    schema_str = _load_schema(schema_path)
+    schema_str = load_schema(schema_path)
     schema_registry = SchemaRegistryClient({"url": config.schema_registry_url})
     deserializer = AvroDeserializer(
         schema_registry_client=schema_registry, schema_str=schema_str
@@ -247,6 +275,11 @@ class AlpacaKafkaConsumer:
         normalized_schema: Path = NORMALIZED_SCHEMA,
     ):
         self._config = config
+        schema_registry = SchemaRegistryClient({"url": config.schema_registry_url})
+        _register_schema_subject(schema_registry, SCHEMA_SUBJECT_TRADES, schema_path)
+        _register_schema_subject(
+            schema_registry, SCHEMA_SUBJECT_NORMALIZED, normalized_schema
+        )
         self._consumer = build_kafka_consumer(config, schema_path)
         self._normalized_trade = build_kafka_producer(
             ProducerConfig.from_env(), normalized_schema
@@ -492,7 +525,7 @@ class AlpacaKafkaConsumer:
                     )
                     self._metrics.increment("consumer_errors")
                     continue
-                if msg.topic() == "alpaca_trades":
+                if msg.topic() == self._config.trades_topic:
                     partition = msg.partition()
                     offset = msg.offset()
                     data_trade = msg.value()
@@ -528,7 +561,7 @@ class AlpacaKafkaConsumer:
                         data_trade, last_quote, partition, offset
                     )
                     self._normalized_trade.produce(
-                        topic=ProducerConfig.normalized_trade,
+                        topic=self._config.normalized_trade_topic,
                         key=trade_normalized["symbol"],
                         value=trade_normalized,
                         on_delivery=self._ack,
@@ -588,7 +621,4 @@ def run(topics: list[str]) -> None:
 
 
 if __name__ == "__main__":
-    run(["alpaca_trades"])
-
-
-## Ajoute les donnée normalize dans la bdd
+    run([ConsumerConfig.trades_topic])

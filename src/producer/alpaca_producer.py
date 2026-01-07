@@ -8,7 +8,6 @@ from time import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import avro.schema
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import CryptoDataStream, StockDataStream
 from confluent_kafka import SerializingProducer
@@ -16,7 +15,6 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import StringSerializer
 
-# from dotenv import dotenv_values
 from src.tools.config_utils import (
     load_env,
     parse_bool,
@@ -25,6 +23,11 @@ from src.tools.config_utils import (
 )
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
+from src.tools.schema_registry import (
+    ensure_schema_compatibility,
+    load_schema,
+    schema_subject_name,
+)
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -34,6 +37,8 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_TRADE = PROJECT_ROOT / "src/schemas/trades.avsc"
 SCHEMA_QUOTE = PROJECT_ROOT / "src/schemas/quotes.avsc"
+SCHEMA_SUBJECT_TRADE = "trades_v1"
+SCHEMA_SUBJECT_QUOTE = "quotes_v1"
 REQUIRED_ENV_KEYS = ("API_KEY_MARKET", "API_SECRET_ALPACA_MARKET")
 
 
@@ -47,12 +52,26 @@ def _to_millis(timestamp: datetime | None) -> int | ValueError:
     return int(timestamp.timestamp() * 1000)
 
 
-def _load_schema(schema_path: Path) -> str:
-    if not schema_path.exists():
-        raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-    schema_str = schema_path.read_text()
-    _ = avro.schema.parse(schema_str)
-    return schema_str
+# def _load_schema(schema_path: Path) -> str:
+#     if not schema_path.exists():
+#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
+#     schema_str = schema_path.read_text()
+#     _ = avro.schema.parse(schema_str)
+#     return schema_str
+
+
+def _register_schema_subject(
+    config: "ProducerConfig", subject_name: str, schema_path: Path
+) -> None:
+    schema_str = load_schema(schema_path)
+    full_name = schema_subject_name(schema_str)
+    if full_name != subject_name:
+        logger.warning(
+            "Schema subject mismatch (expected=%s actual=%s)",
+            subject_name,
+            full_name,
+        )
+    ensure_schema_compatibility(config.schema_registry_client, subject_name, schema_str)
 
 
 class MetricsTracker:
@@ -160,9 +179,9 @@ class ProducerConfig:
     bootstrap_servers: str = "localhost:9092"
     schema_registry_url: str = "http://localhost:8081"
     compression: str = "snappy"
-    quotes_topic: str = "alpaca_quotes_V2"
-    trades_topic: str = "alpaca_trades"
-    normalized_trade: str = "normalized_trade"
+    quotes_topic: str = "quotes_v1"
+    trades_topic: str = "trades_v1"
+    normalized_trade: str = "trades_normalized_v1"
     batch_size: int = 1048576
     min_records_per_batch: int = 10
     max_records_per_batch: int = 200
@@ -303,7 +322,7 @@ def build_kafka_producer(
     """
     Build the Kafka producer.
     """
-    schema_str = _load_schema(schema_path)
+    schema_str = load_schema(schema_path)
     avro_serializer = AvroSerializer(
         schema_registry_client=config.schema_registry_client, schema_str=schema_str
     )
@@ -341,6 +360,8 @@ class AlpacaKafkaProducer:
         """
         self._config = config
         self._type = type
+        _register_schema_subject(config, SCHEMA_SUBJECT_TRADE, schema_trade)
+        _register_schema_subject(config, SCHEMA_SUBJECT_QUOTE, schema_quote)
         now = time()
         self._metrics = MetricsTracker(logger)
         self._metrics_logger = PeriodicMetricsLogger(
@@ -669,9 +690,12 @@ def run(symbols: list[str], type: str) -> None:
     if type == "stock":
         producer = AlpacaKafkaProducer(config, type)
         producer.run(symbols)
+        return
     if type == "crypto":
         producer = AlpacaKafkaProducer(config, type)
         producer.run(symbols)
+        return
+    raise ValueError(f"Unspported stream type {type}")
 
 
 if __name__ == "__main__":

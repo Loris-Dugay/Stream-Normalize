@@ -52,14 +52,6 @@ def _to_millis(timestamp: datetime | None) -> int | ValueError:
     return int(timestamp.timestamp() * 1000)
 
 
-# def _load_schema(schema_path: Path) -> str:
-#     if not schema_path.exists():
-#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-#     schema_str = schema_path.read_text()
-#     _ = avro.schema.parse(schema_str)
-#     return schema_str
-
-
 def _register_schema_subject(
     config: "ProducerConfig", subject_name: str, schema_path: Path
 ) -> None:
@@ -152,9 +144,6 @@ def trade_to_record(trade: dict[str, Any], event_type: str) -> dict[str, Any]:
     """
     Create a safe dict with all the info of trade.
     """
-    # print(
-    #     f"QUOTE {getattr(trade, 'symbol')} PRICE : {getattr(trade, 'price')} SIZE : {_safe_float(getattr(trade, 'size'))}"
-    # )
     return {
         "type": event_type,
         "symbol": getattr(trade, "symbol"),
@@ -193,9 +182,6 @@ class ProducerConfig:
     enable_dead_letter: bool = False
     dead_letter_topic: str = "alpaca_dead_letter"
     dead_letter_use_json: bool = True
-    # schema_registry_client: SchemaRegistryClient = SchemaRegistryClient(
-    #     {"url": schema_registry_url}
-    # )
     schema_registry_client: SchemaRegistryClient | None = None
 
     def __post_init__(self) -> None:
@@ -250,10 +236,6 @@ class ProducerConfig:
 
     @classmethod
     def from_env(cls, env_path: Path = ENV_FILE, **overrides):
-        # env_config = dotenv_values(env_path)
-        # if not env_config:
-        #     raise FileNotFoundError(f"No environment file found at {env_path}")
-
         env_config = load_env(env_path)
         missing = [key for key in REQUIRED_ENV_KEYS if not env_config.get(key)]
         if missing:
@@ -683,7 +665,6 @@ class AlpacaKafkaProducer:
 
 
 def run(symbols: list[str], type: str) -> None:
-    # gere les différents type style OptionsFeed et CryptoFeed
     config = ProducerConfig.from_env()
     config.validate()
     config.log_effective(logger)

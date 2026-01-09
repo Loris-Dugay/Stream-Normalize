@@ -13,7 +13,7 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
 from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
-from src.tools.config_utils import load_env, parse_float, parse_int
+from src.tools.config_utils import load_env, parse_int
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
 from src.tools.schema_registry import (

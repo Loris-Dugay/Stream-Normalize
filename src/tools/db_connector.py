@@ -1,19 +1,39 @@
 import logging
+import os
 from contextlib import contextmanager
-from typing import Optional
+from typing import Any, Dict, Optional
 
-import psycopg2
+from dotenv import load_dotenv
 from psycopg2.pool import SimpleConnectionPool
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
 _pool: Optional[SimpleConnectionPool] = None
 
 
-def connect(config, minconn: int = 1, maxconn: int = 5) -> SimpleConnectionPool:
+def get_db_config() -> Dict[str, Any]:
+    """
+    Return the configuration of the db.
+    First : env variable > default value
+    """
+    return {
+        "host": os.getenv("DB_HOST", "localhost"),
+        "database": os.getenv("DB_NAME", "trading_db"),
+        "user": os.getenv("DB_USER", "trading_user"),
+        "password": os.getenv("DB_PASSWORD", ""),
+    }
+
+
+def connect(
+    config: Dict | None = None, minconn: int = 1, maxconn: int = 5
+) -> SimpleConnectionPool:
     """
     Initialize (or return) a connection pool for the provided configuration.
     """
+    if config is None:
+        config = get_db_config()
     return init_pool(config, minconn=minconn, maxconn=maxconn)
 
 
@@ -54,12 +74,3 @@ def close_pool() -> None:
         _pool.closeall()
         _pool = None
         logger.info("Closed Postgresql connection pool.")
-
-
-# def connect(config):
-#     try:
-#         with psycopg2.connect(**config) as conn:
-#             print("Connected to the Postgresql server.")
-#             return conn
-#     except (psycopg2.DatabaseError, Exception) as error:
-#         print(error)

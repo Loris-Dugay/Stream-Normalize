@@ -18,7 +18,6 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
 from src.producer.alpaca_producer import ENV_FILE, ProducerConfig, build_kafka_producer
-from src.tools.config_parser import load_config
 from src.tools.config_utils import load_env, parse_float, parse_int
 from src.tools.db_connector import connect, get_connection
 from src.tools.loggin_utils import configure_logging
@@ -35,20 +34,10 @@ logger = logging.getLogger(__name__)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENV_FILE = PROJECT_ROOT / ".env"
 SCHEMA_FILE = PROJECT_ROOT / "src/schemas/trades.avsc"
 NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
 SCHEMA_SUBJECT_TRADES = "trades_v1"
 SCHEMA_SUBJECT_NORMALIZED = "trades_normalized_v1"
-REDIS_PASSWORD = "testpassword"
-
-
-# def _load_schema(schema_path: Path) -> str:
-#     if not schema_path.exists():
-#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-#     schema_str = schema_path.read_text()
-#     _ = avro.schema.parse(schema_str)
-#     return schema_str
 
 
 def _register_schema_subject(
@@ -76,6 +65,7 @@ class ConsumerConfig:
     schema_registry_url: str = "http://localhost:8081"
     redis_host: str = "localhost"
     redis_port: int = 6379
+    redis_password: str | None = None
     group_id: str = "alpaca_market_V2"
     auto_offset_reset: str = "earliest"
     trades_topic: str = "trades_v1"
@@ -104,6 +94,7 @@ class ConsumerConfig:
             "schema_registry_url": self.schema_registry_url,
             "redis_host": self.redis_host,
             "redis_port": self.redis_port,
+            "redis_password": self.redis_password,
             "group_id": self.group_id,
             "auto_offset_reset": self.auto_offset_reset,
             "trades_topic": self.trades_topic,
@@ -129,6 +120,7 @@ class ConsumerConfig:
             ),
             "redis_host": env_config.get("REDIS_HOST", cls.redis_host),
             "redis_port": parse_int(env_config, "REDIS_PORT", cls.redis_port),
+            "redis_password": env_config.get("REDIS_PASSWORD", cls.redis_password),
             "group_id": env_config.get("TRADES_CONSUMER_GROUP_ID", cls.group_id),
             "auto_offset_reset": env_config.get(
                 "TRADES_CONSUMER_OFFSET_RESET", cls.auto_offset_reset
@@ -158,7 +150,7 @@ def build_redis(config: ConsumerConfig):
     return redis.Redis(
         host=config.redis_host,
         port=config.redis_port,
-        password=REDIS_PASSWORD,
+        password=config.redis_password,
         decode_responses=True,
     )
 
@@ -285,8 +277,7 @@ class AlpacaKafkaConsumer:
             ProducerConfig.from_env(), normalized_schema
         )
         self._cache = build_redis(config)
-        self._db_config = load_config(PROJECT_ROOT / "src/tools/database.ini")
-        self._pool = connect(self._db_config)
+        self._pool = connect()
         self._db_writer = TradeBatchWriter(
             batch_size=config.db_batch_size,
             flush_interval_s=config.db_flush_interval_s,

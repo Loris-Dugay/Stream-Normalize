@@ -12,15 +12,13 @@ from confluent_kafka import DeserializingConsumer
 from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 
-from src.producer.alpaca_producer import ProducerConfig, build_kafka_producer
+from src.consumer.common import register_schema_subject
+from src.producer.config import ProducerConfig
+from src.producer.kafka_helpers import build_kafka_producer
 from src.tools.config_utils import load_env, parse_int
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
-from src.tools.schema_registry import (
-    ensure_schema_compatibility,
-    load_schema,
-    schema_subject_name,
-)
+from src.tools.schema_registry import load_schema
 
 configure_logging()
 logger = logging.getLogger(__name__)
@@ -32,28 +30,6 @@ NORMALIZED_SCHEMA = PROJECT_ROOT / "src/schemas/trade_normalize.avsc"
 SCHEMA_SUBJECT_QUOTES = "quotes_v1"
 SCHEMA_SUBJECT_NORMALIZED = "trades_normalized_v1"
 REDIS_PASSWORD = "testpassword"
-
-
-# def _load_schema(schema_path: Path) -> str:
-#     if not schema_path.exists():
-#         raise FileNotFoundError(f"Missing Avro schema at {schema_path}")
-#     schema_str = schema_path.read_text()
-#     _ = avro.schema.parse(schema_str)
-#     return schema_str
-
-
-def _register_schema_subject(
-    client: SchemaRegistryClient, subject_name: str, schema_path: Path
-) -> None:
-    schema_str = load_schema(schema_path)
-    full_name = schema_subject_name(schema_str)
-    if full_name != subject_name:
-        logger.warning(
-            "Schema subject mismatch (expected=%s actual=%s)",
-            subject_name,
-            full_name,
-        )
-    ensure_schema_compatibility(client, subject_name, schema_str)
 
 
 @dataclass(frozen=True)
@@ -158,8 +134,8 @@ class KafkaQuoteConsumer:
     ):
         self._config = config
         schema_registry = SchemaRegistryClient({"url": config.schema_registry_url})
-        _register_schema_subject(schema_registry, SCHEMA_SUBJECT_QUOTES, schema_path)
-        _register_schema_subject(
+        register_schema_subject(schema_registry, SCHEMA_SUBJECT_QUOTES, schema_path)
+        register_schema_subject(
             schema_registry, SCHEMA_SUBJECT_NORMALIZED, normalized_schema
         )
         self._consumer = build_kafka_consumer(config, schema_path)

@@ -1,326 +1,31 @@
 import json
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from alpaca.data.enums import DataFeed
 from alpaca.data.live import CryptoDataStream, StockDataStream
 from confluent_kafka import SerializingProducer
-from confluent_kafka.schema_registry import SchemaRegistryClient
-from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import StringSerializer
 
-from src.tools.config_utils import (
-    load_env,
-    parse_bool,
-    parse_int,
-    redact_config,
+from src.producer.config import (
+    SCHEMA_QUOTE,
+    SCHEMA_SUBJECT_QUOTE,
+    SCHEMA_SUBJECT_TRADE,
+    SCHEMA_TRADE,
+    ProducerConfig,
 )
+from src.producer.kafka_helpers import build_kafka_producer, register_schema_subject
+from src.producer.metrics_tracker import MetricsTracker
+from src.producer.records import quote_to_record, to_millis, trade_to_record
 from src.tools.loggin_utils import configure_logging
 from src.tools.metrics import PeriodicMetricsLogger
-from src.tools.schema_registry import (
-    ensure_schema_compatibility,
-    load_schema,
-    schema_subject_name,
-)
 
 configure_logging()
 logger = logging.getLogger(__name__)
-
-
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-ENV_FILE = PROJECT_ROOT / ".env"
-SCHEMA_TRADE = PROJECT_ROOT / "src/schemas/trades.avsc"
-SCHEMA_QUOTE = PROJECT_ROOT / "src/schemas/quotes.avsc"
-SCHEMA_SUBJECT_TRADE = "trades_v1"
-SCHEMA_SUBJECT_QUOTE = "quotes_v1"
-REQUIRED_ENV_KEYS = ("API_KEY_MARKET", "API_SECRET_ALPACA_MARKET")
-
-
-def _safe_float(value: float | int | None) -> float | None:
-    return float(value) if value is not None else None
-
-
-def _to_millis(timestamp: datetime | None) -> int | ValueError:
-    if timestamp is None:
-        raise ValueError("timestamp is required to build the record")
-    return int(timestamp.timestamp() * 1000)
-
-
-def _register_schema_subject(
-    config: "ProducerConfig", subject_name: str, schema_path: Path
-) -> None:
-    schema_str = load_schema(schema_path)
-    full_name = schema_subject_name(schema_str)
-    if full_name != subject_name:
-        logger.warning(
-            "Schema subject mismatch (expected=%s actual=%s)",
-            subject_name,
-            full_name,
-        )
-    ensure_schema_compatibility(config.schema_registry_client, subject_name, schema_str)
-
-
-class MetricsTracker:
-    """
-    Minimal metrics helper to keep structured counters and aggregates.
-    """
-
-    def __init__(self, log: logging.Logger):
-        self._log = log
-        self._latencies: dict[str, dict[str, float | int]] = defaultdict(
-            lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0}
-        )
-        self._error_counts: dict[str, int] = defaultdict(int)
-        self._batch_sizes: dict[str, list[int]] = defaultdict(list)
-
-    def record_latency(self, producer_key: str, latency_ms: float) -> None:
-        stats = self._latencies[producer_key]
-        stats["count"] += 1
-        stats["total_ms"] += latency_ms
-        stats["max_ms"] = max(stats["max_ms"], latency_ms)
-        self._log.debug(
-            "metrics.produce_latency",
-            extra={
-                "metric": "produce_latency",
-                "producer": producer_key,
-                "latency_ms": round(latency_ms, 3),
-                "avg_ms": round(stats["total_ms"] / stats["count"], 3),
-                "max_ms": round(stats["max_ms"], 3),
-            },
-        )
-
-    def record_batch(self, producer_key: str, size: int, symbol: str) -> None:
-        self._batch_sizes[producer_key].append(size)
-        self._log.info(
-            "metrics.batch_flush",
-            extra={
-                "metric": "batch_flush",
-                "producer": producer_key,
-                "symbol": symbol,
-                "batch_size": size,
-                "total_batches": len(self._batch_sizes[producer_key]),
-            },
-        )
-
-    def record_error(self, error_type: str, **details: Any) -> None:
-        self._error_counts[error_type] += 1
-        self._log.warning(
-            "metrics.error",
-            extra={
-                "metric": "error",
-                "error_type": error_type,
-                "count": self._error_counts[error_type],
-                **details,
-            },
-        )
-
-
-def quote_to_record(quote: dict[str, Any], event_type: str) -> dict[str, Any]:
-    """
-    Create a safe dict with all the info of quote.
-    """
-    return {
-        "type": event_type,
-        "symbol": getattr(quote, "symbol"),
-        "bid_price": _safe_float(getattr(quote, "bid_price", None)),
-        "ask_price": _safe_float(getattr(quote, "ask_price", None)),
-        "bid_size": _safe_float(getattr(quote, "bid_size", None)),
-        "ask_size": _safe_float(getattr(quote, "ask_size", None)),
-        "timestamp": _to_millis(getattr(quote, "timestamp", None)),
-        "conditions": list(getattr(quote, "conditions", []) or []),
-        "bid_exchange": getattr(quote, "bid_exchange", None),
-        "ask_exchange": getattr(quote, "ask_exchange", None),
-        "tape": getattr(quote, "tape", None),
-    }
-
-
-def trade_to_record(trade: dict[str, Any], event_type: str) -> dict[str, Any]:
-    """
-    Create a safe dict with all the info of trade.
-    """
-    return {
-        "type": event_type,
-        "symbol": getattr(trade, "symbol"),
-        "price": _safe_float(getattr(trade, "price", None)),
-        "size": _safe_float(getattr(trade, "size", None)),
-        "timestamp": _to_millis(getattr(trade, "timestamp", None)),
-        "conditions": list(getattr(trade, "conditions", []) or []),
-        "exchange": getattr(trade, "exchange", None),
-        "tape": getattr(trade, "tape", None),
-    }
-
-
-@dataclass(frozen=True)
-class ProducerConfig:
-    """
-    A class with all the variable linked with the config on the producer.
-    Cam be override.
-    """
-
-    api_key: str
-    api_secret: str
-    bootstrap_servers: str = "localhost:9092"
-    schema_registry_url: str = "http://localhost:8081"
-    compression: str = "snappy"
-    quotes_topic: str = "quotes_v1"
-    trades_topic: str = "trades_v1"
-    normalized_trade: str = "trades_normalized_v1"
-    batch_size: int = 1048576
-    min_records_per_batch: int = 10
-    max_records_per_batch: int = 200
-    max_delay_ms: int = 200
-    linger_ms: int = 5
-    poll_interval: int = 10
-    data_feed: DataFeed = DataFeed.IEX
-    max_buffer_retries: int = 3
-    enable_dead_letter: bool = False
-    dead_letter_topic: str = "alpaca_dead_letter"
-    dead_letter_use_json: bool = True
-    schema_registry_client: SchemaRegistryClient | None = None
-
-    def __post_init__(self) -> None:
-        if self.schema_registry_client is None:
-            object.__setattr__(
-                self,
-                "schema_registry_client",
-                SchemaRegistryClient({"url": self.schema_registry_url}),
-            )
-
-    def validate(self) -> None:
-        errors = []
-        if self.batch_size <= 0:
-            errors.append("batch_size must be > 0")
-        if self.min_records_per_batch <= 0:
-            errors.append("min_records_per_batch must be > 0")
-        if self.max_records_per_batch <= 0:
-            errors.append("max_records_per_batch must be > 0")
-        if self.min_records_per_batch > self.max_records_per_batch:
-            errors.append("min_records_per_batch must be <= max_records_per_batch")
-        if self.max_delay_ms < 0:
-            errors.append("max_delay_ms must be >= 0")
-        if self.linger_ms < 0:
-            errors.append("linger_ms must be >= 0")
-        if self.poll_interval <= 0:
-            errors.append("poll_interval must be > 0")
-        if self.max_buffer_retries < 0:
-            errors.append("max_buffer_retries must be >= 0")
-        if errors:
-            raise ValueError("Invalid ProducerConfig: " + "; ".join(errors))
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "bootstrap_servers": self.bootstrap_servers,
-            "schema_registry_url": self.schema_registry_url,
-            "compression": self.compression,
-            "quotes_topic": self.quotes_topic,
-            "trades_topic": self.trades_topic,
-            "normalized_trade": self.normalized_trade,
-            "batch_size": self.batch_size,
-            "min_records_per_batch": self.min_records_per_batch,
-            "max_records_per_batch": self.max_records_per_batch,
-            "max_delay_ms": self.max_delay_ms,
-            "linger_ms": self.linger_ms,
-            "poll_interval": self.poll_interval,
-            "data_feed": str(self.data_feed),
-            "max_buffer_retries": self.max_buffer_retries,
-            "enable_dead_letter": self.enable_dead_letter,
-            "dead_letter_topic": self.dead_letter_topic,
-            "dead_letter_use_json": self.dead_letter_use_json,
-        }
-
-    @classmethod
-    def from_env(cls, env_path: Path = ENV_FILE, **overrides):
-        env_config = load_env(env_path)
-        missing = [key for key in REQUIRED_ENV_KEYS if not env_config.get(key)]
-        if missing:
-            raise ValueError(
-                f"Missing required environment variables: {', '.join(missing)}"
-            )
-
-        base_kwargs = {
-            "api_key": env_config["API_KEY_MARKET"],
-            "api_secret": env_config["API_SECRET_ALPACA_MARKET"],
-            "bootstrap_servers": env_config.get(
-                "KAFKA_BOOTSTRAP_SERVERS", cls.bootstrap_servers
-            ),
-            "schema_registry_url": env_config.get(
-                "SCHEMA_REGISTRY_URL", cls.schema_registry_url
-            ),
-            "compression": env_config.get("KAFKA_COMPRESSION", cls.compression),
-            "quotes_topic": env_config.get("QUOTES_TOPIC", cls.quotes_topic),
-            "trades_topic": env_config.get("TRADES_TOPIC", cls.trades_topic),
-            "normalized_trade": env_config.get(
-                "NORMALIZED_TRADE_TOPIC", cls.normalized_trade
-            ),
-            "batch_size": parse_int(env_config, "PRODUCER_BATCH_SIZE", cls.batch_size),
-            "min_records_per_batch": parse_int(
-                env_config, "PRODUCER_MIN_RECORDS_PER_BATCH", cls.min_records_per_batch
-            ),
-            "max_records_per_batch": parse_int(
-                env_config, "PRODUCER_MAX_RECORDS_PER_BATCH", cls.max_records_per_batch
-            ),
-            "max_delay_ms": parse_int(
-                env_config, "PRODUCER_MAX_DELAY_MS", cls.max_delay_ms
-            ),
-            "linger_ms": parse_int(env_config, "PRODUCER_LINGER_MS", cls.linger_ms),
-            "poll_interval": parse_int(
-                env_config, "PRODUCER_POLL_INTERVAL", cls.poll_interval
-            ),
-            "max_buffer_retries": parse_int(
-                env_config, "PRODUCER_MAX_BUFFER_RETRIES", cls.max_buffer_retries
-            ),
-            "enable_dead_letter": parse_bool(
-                env_config, "PRODUCER_ENABLE_DEAD_LETTER", cls.enable_dead_letter
-            ),
-            "dead_letter_topic": env_config.get(
-                "PRODUCER_DEAD_LETTER_TOPIC", cls.dead_letter_topic
-            ),
-            "dead_letter_use_json": parse_bool(
-                env_config,
-                "PRODUCER_DEAD_LETTER_USE_JSON",
-                cls.dead_letter_use_json,
-            ),
-        }
-        base_kwargs.update(overrides)
-        return cls(**base_kwargs)
-
-    def log_effective(self, log: logging.Logger) -> None:
-        redacted = redact_config(
-            self.to_dict(),
-            secrets={"api_key", "api_secret"},
-        )
-        log.info("Effective producer config", extra={"config": redacted})
-
-
-def build_kafka_producer(
-    config: ProducerConfig, schema_path: Path
-) -> SerializingProducer:
-    """
-    Build the Kafka producer.
-    """
-    schema_str = load_schema(schema_path)
-    avro_serializer = AvroSerializer(
-        schema_registry_client=config.schema_registry_client, schema_str=schema_str
-    )
-    return SerializingProducer(
-        {
-            "bootstrap.servers": config.bootstrap_servers,
-            "key.serializer": StringSerializer("utf_8"),
-            "value.serializer": avro_serializer,
-            "batch.size": config.batch_size,
-            "linger.ms": config.linger_ms,
-            "compression.type": config.compression,
-            "acks": "all",
-            "retries": 5,
-            "max.in.flight.requests.per.connection": 5,
-        }
-    )
 
 
 class AlpacaKafkaProducer:
@@ -342,8 +47,8 @@ class AlpacaKafkaProducer:
         """
         self._config = config
         self._type = type
-        _register_schema_subject(config, SCHEMA_SUBJECT_TRADE, schema_trade)
-        _register_schema_subject(config, SCHEMA_SUBJECT_QUOTE, schema_quote)
+        register_schema_subject(config, SCHEMA_SUBJECT_TRADE, schema_trade)
+        register_schema_subject(config, SCHEMA_SUBJECT_QUOTE, schema_quote)
         now = time()
         self._metrics = MetricsTracker(logger)
         self._metrics_logger = PeriodicMetricsLogger(
@@ -488,7 +193,7 @@ class AlpacaKafkaProducer:
 
         batch_payload = {
             "batch_type": f"{self._type}_{producer_key}",
-            "batch_ts": _to_millis(datetime.now(ZoneInfo("America/New_York"))),
+            "batch_ts": to_millis(datetime.now(ZoneInfo("America/New_York"))),
             "count": len(buffer["records"]),
             "events": list(buffer["records"]),
         }
@@ -565,7 +270,7 @@ class AlpacaKafkaProducer:
             "failed_topic": failed_topic,
             "failed_key": failed_key,
             "reason": reason,
-            "timestamp": _to_millis(datetime.now(ZoneInfo("America/New_York"))),
+            "timestamp": to_millis(datetime.now(ZoneInfo("America/New_York"))),
             "payload": value,
         }
         if not self._dead_letter_producer:
@@ -608,6 +313,20 @@ class AlpacaKafkaProducer:
                 exc,
             )
 
+    def _build_stream(self) -> CryptoDataStream | StockDataStream:
+        if self._type == "stock":
+            return StockDataStream(
+                self._config.api_key,
+                self._config.api_secret,
+                feed=self._config.data_feed,
+            )
+        if self._type == "crypto":
+            return CryptoDataStream(
+                self._config.api_key,
+                self._config.api_secret,
+            )
+        raise ValueError(f"Unsupported stream type {self._type}")
+
     def run(self, symbols: list[str]) -> None:
         """
         Start to get data from Alpaca based on symbols given.
@@ -615,18 +334,7 @@ class AlpacaKafkaProducer:
         if not symbols:
             raise ValueError("At least one symbol is required to stream data")
 
-        stream = StockDataStream(
-            self._config.api_key,
-            self._config.api_secret,
-            feed=self._config.data_feed,
-        )
-
-        # stream = CryptoDataStream(
-        #     self._config.api_key,
-        #     self._config.api_secret,
-        #     # feed=self._config.data_feed,
-        # )
-
+        stream = self._build_stream()
         stream.subscribe_quotes(self.on_quote, *symbols)
         stream.subscribe_trades(self.on_trade, *symbols)
 
@@ -668,15 +376,10 @@ def run(symbols: list[str], type: str) -> None:
     config = ProducerConfig.from_env()
     config.validate()
     config.log_effective(logger)
-    if type == "stock":
-        producer = AlpacaKafkaProducer(config, type)
-        producer.run(symbols)
-        return
-    if type == "crypto":
-        producer = AlpacaKafkaProducer(config, type)
-        producer.run(symbols)
-        return
-    raise ValueError(f"Unspported stream type {type}")
+    if type not in {"stock", "cyrpto"}:
+        raise ValueError(f"Unspported stream type {type}")
+    producer = AlpacaKafkaProducer(config, type)
+    producer.run(symbols)
 
 
 if __name__ == "__main__":

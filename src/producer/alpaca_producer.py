@@ -376,7 +376,7 @@ def run(symbols: list[str], type: str) -> None:
     config = ProducerConfig.from_env()
     config.validate()
     config.log_effective(logger)
-    if type not in {"stock", "cyrpto"}:
+    if type not in {"stock", "crypto"}:
         raise ValueError(f"Unspported stream type {type}")
     producer = AlpacaKafkaProducer(config, type)
     producer.run(symbols)

@@ -8,6 +8,8 @@ from typing import Any
 
 from confluent_kafka.schema_registry import SchemaRegistryClient
 
+from src.benchmark.collector import BenchmarkCollector
+from src.benchmark.reporter import BenchmarkReporter
 from src.consumer.common import PROJECT_ROOT, register_schema_subject
 from src.producer.config import ProducerConfig
 from src.producer.kafka_helpers import build_kafka_producer
@@ -44,6 +46,10 @@ class KafkaQuoteConsumer:
         self._cache = build_redis(config)
         self._stop_event = Event()
         self._metrics = PeriodicMetricsLogger("quotes_consumer", logger, interval_s=15)
+        self._bench = BenchmarkCollector()
+        self._bench_reporter = BenchmarkReporter(
+            self._bench, interval_s=30, persist_to_db=True
+        )
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -65,8 +71,9 @@ class KafkaQuoteConsumer:
         last_quote = data["events"][-1]
         symbol = last_quote["symbol"]
         normalize = self._normalize_for_cache(last_quote)
-        self._cache.hset(f"last:{symbol}", mapping=normalize)
-        self._cache.expire(f"last:{symbol}", self._config.redis_ttl_seconds)
+        with self._bench.measure(BenchmarkCollector.REDIS_WRITE):
+            self._cache.hset(f"last:{symbol}", mapping=normalize)
+            self._cache.expire(f"last:{symbol}", self._config.redis_ttl_seconds)
         self._metrics.increment("cache_writes")
         logger.info(
             "Cached last quote",
@@ -125,6 +132,7 @@ class KafkaQuoteConsumer:
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
 
+        self._bench_reporter.start()
         backoff_seconds = 1
 
         try:
@@ -179,5 +187,6 @@ class KafkaQuoteConsumer:
                     self._commit_offset(msg)
                     self._metrics.report_if_needed()
         finally:
+            self._bench_reporter.stop()
             self._metrics.flush()
             self._close()

@@ -4,6 +4,7 @@ from time import perf_counter
 from typing import Any, List, Tuple
 from zoneinfo import ZoneInfo
 
+from src.benchmark.collector import BenchmarkCollector
 from src.tools.db_connector import get_connection
 
 logger = logging.getLogger(__name__)
@@ -14,13 +15,19 @@ def _totimestampz(date: int):
 
 
 class TradeBatchWriter:
-    def __init__(self, batch_size: int = 50, flush_interval_s: float = 1.0):
+    def __init__(
+        self,
+        batch_size: int = 50,
+        flush_interval_s: float = 1.0,
+        bench: BenchmarkCollector | None = None,
+    ):
         self._batch: List[Tuple[dict[str, Any], dict[str, Any]]] = []
         self.batch_size = batch_size
         self.flush_interval_s = flush_interval_s
         self.insert_failures = 0
         self.last_flush_latency_ms: float | None = None
         self._last_flush = perf_counter()
+        self._bench = bench
 
     def enqueue(self, trade_normalized: dict[str, Any], quote_used: dict[str, Any]):
         self._batch.append((trade_normalized, quote_used))
@@ -35,17 +42,26 @@ class TradeBatchWriter:
                 return
 
         start_time = now
+        batch_len = len(self._batch)
         try:
             with get_connection() as conn:
                 with conn.cursor() as cur:
                     for trade_normalized, quote_used in self._batch:
+                        row_start = perf_counter()
                         self._insert_trade(cur, trade_normalized)
                         self._insert_quote(cur, quote_used)
+                        if self._bench:
+                            row_ms = (perf_counter() - row_start) * 1000
+                            self._bench.record(BenchmarkCollector.DB_WRITE, row_ms)
                 conn.commit()
             self.last_flush_latency_ms = (perf_counter() - start_time) * 1000
+            if self._bench:
+                self._bench.record(
+                    BenchmarkCollector.DB_BATCH_FLUSH, self.last_flush_latency_ms
+                )
             logger.info(
                 "Flushed %s trade rows (%.2f ms)",
-                len(self._batch),
+                batch_len,
                 self.last_flush_latency_ms,
             )
             self._last_flush = perf_counter()

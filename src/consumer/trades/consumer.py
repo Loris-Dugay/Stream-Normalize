@@ -6,10 +6,13 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from threading import Event
+from time import perf_counter
 from typing import Any
 
 from confluent_kafka.schema_registry import SchemaRegistryClient
 
+from src.benchmark.collector import BenchmarkCollector
+from src.benchmark.reporter import BenchmarkReporter
 from src.consumer.common import PROJECT_ROOT, register_schema_subject
 from src.producer.config import ProducerConfig
 from src.producer.kafka_helpers import build_kafka_producer
@@ -47,12 +50,17 @@ class AlpacaTradesConsumer:
         )
         self._cache = build_redis(config)
         self._pool = connect()
+        self._bench = BenchmarkCollector()
         self._db_writer = TradeBatchWriter(
             batch_size=config.db_batch_size,
             flush_interval_s=config.db_flush_interval_s,
+            bench=self._bench,
         )
         self._stop_event = Event()
         self._metrics = PeriodicMetricsLogger("trades_consumer", logger, interval_s=15)
+        self._bench_reporter = BenchmarkReporter(
+            self._bench, interval_s=30, persist_to_db=True
+        )
 
     def _consume(self, topics: list[str]):
         consumer = self._consumer
@@ -86,7 +94,8 @@ class AlpacaTradesConsumer:
         )
 
     def _get_last_quote(self, symbol: str):
-        raw_quote = self._cache.hgetall(f"last:{symbol}")
+        with self._bench.measure(BenchmarkCollector.REDIS_READ):
+            raw_quote = self._cache.hgetall(f"last:{symbol}")
 
         required_fields = {
             "type",
@@ -277,12 +286,14 @@ class AlpacaTradesConsumer:
         signal.signal(signal.SIGINT, self._handle_signal)
         signal.signal(signal.SIGTERM, self._handle_signal)
 
+        self._bench_reporter.start()
         backoff_seconds = 1
 
         try:
             while not self._stop_event.is_set():
                 try:
-                    msg = consumer.poll(self._config.poll_timeout_s)
+                    with self._bench.measure(BenchmarkCollector.KAFKA_CONSUMER_POLL):
+                        msg = consumer.poll(self._config.poll_timeout_s)
                 except Exception as err:
                     logger.exception("Error polling Kafka for trades: %s", err)
                     self._metrics.increment("poll_errors")
@@ -307,6 +318,7 @@ class AlpacaTradesConsumer:
                     self._metrics.increment("consumer_errors")
                     continue
                 if msg.topic() == self._config.trades_topic:
+                    process_start = perf_counter()
                     partition = msg.partition()
                     offset = msg.offset()
                     data_trade = msg.value()
@@ -355,6 +367,17 @@ class AlpacaTradesConsumer:
                             "Failed to enqueue db writes for symbols %s",
                             data_trade["symbol"],
                         )
+                    # ── Benchmark: kafka consumer process latency ────────
+                    process_ms = (perf_counter() - process_start) * 1000
+                    self._bench.record(
+                        BenchmarkCollector.KAFKA_CONSUMER_PROCESS, process_ms
+                    )
+                    # ── Benchmark: end-to-end (Alpaca event ts → now) ────
+                    alpaca_event_ts_ms = data_trade.get("timestamp")
+                    if alpaca_event_ts_ms is not None:
+                        e2e_ms = time.time() * 1000 - alpaca_event_ts_ms
+                        self._bench.record(BenchmarkCollector.END_TO_END, e2e_ms)
+
                     logger.info(
                         "Processed trade",
                         extra={
@@ -369,4 +392,5 @@ class AlpacaTradesConsumer:
                     self._commit_offset(msg)
                     self._metrics.report_if_needed()
         finally:
+            self._bench_reporter.stop()
             self._close()

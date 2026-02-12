@@ -33,3 +33,21 @@ CREATE TABLE IF NOT EXISTS trades_normalized (
 SELECT create_hypertable('trades_normalized', 'time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE);
 CREATE UNIQUE INDEX trades_normalized_unique_idx ON trades_normalized (time, symbol, id);
 SELECT add_dimension('trades_normalized', by_hash('symbol', 8));
+
+
+-- ── Benchmark latency metrics ───────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS benchmark_latencies (
+    time          TIMESTAMPTZ     NOT NULL,
+    stage         TEXT            NOT NULL,   -- e.g. redis_read, kafka_consumer_poll, end_to_end
+    sample_count  INTEGER         NOT NULL,
+    min_ms        DOUBLE PRECISION NOT NULL,
+    max_ms        DOUBLE PRECISION NOT NULL,
+    avg_ms        DOUBLE PRECISION NOT NULL,
+    p50_ms        DOUBLE PRECISION NOT NULL,
+    p99_ms        DOUBLE PRECISION NOT NULL,
+    throughput    DOUBLE PRECISION NOT NULL,  -- samples / sec over the window
+    window_s      DOUBLE PRECISION NOT NULL   -- reporting window length
+);
+
+SELECT create_hypertable('benchmark_latencies', 'time', chunk_time_interval => INTERVAL '1 day', if_not_exists => TRUE);
+CREATE INDEX IF NOT EXISTS benchmark_latencies_stage_idx ON benchmark_latencies (stage, time DESC);

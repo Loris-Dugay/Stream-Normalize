@@ -239,7 +239,7 @@ class AlpacaKafkaProducer:
                 },
             )
             return
-        logger.error(
+        logger.debug(
             "Delivered message",
             extra={
                 "topic": msg.topic(),
